@@ -103,6 +103,7 @@ public sealed class O5Shortcut {
 /// <summary>Polled hotkey registry. Register at init, pump via <see cref="HandleUpdate"/>.</summary>
 public static class O5ShortcutManager {
     private static readonly Dictionary<string, O5Shortcut> _shortcuts = new();
+    private static List<O5Shortcut>? _scratch;
 
     /// <summary>When true, shortcuts reset silently. Defaults to the O5Kit input-focus check. Replace to combine with your own blocker.</summary>
     public static Func<bool>? IsSuspended { get; set; } = () => Control.O5InputBlocker.IsEditing;
@@ -134,42 +135,58 @@ public static class O5ShortcutManager {
 
     /// <summary>Polls all hotkeys. Call once per frame.</summary>
     public static void HandleUpdate() {
-        foreach (var shortcut in new List<O5Shortcut>(_shortcuts.Values)) {
-            if (IsSuspended?.Invoke() == true) {
-                Reset(shortcut);
-                continue;
+        // Snapshot: callbacks may register or unregister. Taken out of the field so a nested call gets its own list.
+        List<O5Shortcut> snapshot = _scratch ?? new List<O5Shortcut>();
+        _scratch = null;
+        try {
+            foreach (var shortcut in _shortcuts.Values) {
+                snapshot.Add(shortcut);
             }
 
-            if (shortcut.Combo.WasReleased()) {
-                if (shortcut.Pressed) {
-                    shortcut.OnReleased?.Invoke(shortcut);
-                }
+            for (int i = 0; i < snapshot.Count; i++) {
+                Poll(snapshot[i]);
+            }
+        } finally {
+            snapshot.Clear();
+            _scratch = snapshot;
+        }
+    }
 
-                Reset(shortcut);
-                continue;
+    private static void Poll(O5Shortcut shortcut) {
+        if (IsSuspended?.Invoke() == true) {
+            Reset(shortcut);
+            return;
+        }
+
+        if (shortcut.Combo.WasReleased()) {
+            if (shortcut.Pressed) {
+                shortcut.OnReleased?.Invoke(shortcut);
             }
 
-            if (!shortcut.Pressed) {
-                if (shortcut.Combo.WasPressed()) {
-                    shortcut.Pressed = true;
-                    shortcut.PressTime = Time.unscaledTime;
-                    shortcut.HeldFired = false;
-                    shortcut.OnPressed?.Invoke(shortcut);
-                }
+            Reset(shortcut);
+            return;
+        }
 
-                continue;
+        if (!shortcut.Pressed) {
+            if (shortcut.Combo.WasPressed()) {
+                shortcut.Pressed = true;
+                shortcut.PressTime = Time.unscaledTime;
+                shortcut.HeldFired = false;
+                shortcut.OnPressed?.Invoke(shortcut);
             }
 
-            if (!shortcut.Combo.IsHeld()) {
-                Reset(shortcut);
-                continue;
-            }
+            return;
+        }
 
-            if (!shortcut.HeldFired && shortcut.HoldSeconds > 0f &&
-                Time.unscaledTime - shortcut.PressTime >= shortcut.HoldSeconds) {
-                shortcut.HeldFired = true;
-                shortcut.OnHeld?.Invoke(shortcut);
-            }
+        if (!shortcut.Combo.IsHeld()) {
+            Reset(shortcut);
+            return;
+        }
+
+        if (!shortcut.HeldFired && shortcut.HoldSeconds > 0f &&
+            Time.unscaledTime - shortcut.PressTime >= shortcut.HoldSeconds) {
+            shortcut.HeldFired = true;
+            shortcut.OnHeld?.Invoke(shortcut);
         }
     }
 

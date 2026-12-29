@@ -20,6 +20,8 @@ public enum O5ColorMode {
 /// <summary>HSV wheel + RGB/HSV/OKLCH channel sliders + hex field, in an auto-placed popup.</summary>
 public sealed class O5ColorPicker : O5Object {
     private const int TextureSize = 256;
+    // Side of the texture redrawn while the hue is dragged. Must divide TextureSize.
+    private const int LiveTextureSize = 64;
     private const int SrgbLutSize = 2048;
     private const float PopupWidth = 360f;
     private const float PopupHeight = 578f;
@@ -57,33 +59,57 @@ public sealed class O5ColorPicker : O5Object {
     /// <summary>Fired on commit.</summary>
     public Action<Color>? OnComplete { get; set; }
 
+    /// <summary>Popup visuals built by the factory on first open.</summary>
+    internal sealed class PopupParts {
+        public GameObject Body = null!;
+        public CanvasGroup BodyCanvas = null!;
+        public RectTransform Wheel = null!;
+        public RectTransform HueHandle = null!;
+        public RectTransform ColorHandle = null!;
+        public O5Slider[] Sliders = null!;
+        public Image RgbBackground = null!;
+        public TMPro.TextMeshProUGUI RgbLabel = null!;
+        public Image HsvBackground = null!;
+        public TMPro.TextMeshProUGUI HsvLabel = null!;
+        public Image? OklchBackground;
+        public TMPro.TextMeshProUGUI? OklchLabel;
+    }
+
     private readonly RectTransform _canvasRect;
     private readonly Camera? _canvasCamera;
-    private readonly RectTransform _popupRect;
-    private readonly GameObject _popup;
-    private readonly GameObject _popupBlocker;
-    private readonly CanvasGroup _popupCanvas;
-    private readonly GameObject _body;
-    private readonly RectTransform _bodyRect;
-    private readonly CanvasGroup _bodyCanvas;
     private readonly Image _preview;
     private readonly TMPro.TextMeshProUGUI _previewLabel;
-    private readonly RectTransform _wheelRect;
-    private readonly RectTransform _hueHandle;
-    private readonly RectTransform _colorHandle;
     private readonly O5InputField _hexInput;
     private readonly Image _hexOutline;
-    private readonly O5Slider[] _sliders;
-    private readonly Image _rgbModeBackground;
-    private readonly Image _hsvModeBackground;
-    private readonly Image? _oklchModeBackground;
-    private readonly TMPro.TextMeshProUGUI _rgbModeLabel;
-    private readonly TMPro.TextMeshProUGUI _hsvModeLabel;
-    private readonly TMPro.TextMeshProUGUI? _oklchModeLabel;
-    private readonly Texture2D _texture;
-    private readonly Sprite _textureSprite;
-    private readonly Color32[] _pixels = new Color32[TextureSize * TextureSize];
-    private readonly float[] _maxChromaByX = new float[TextureSize];
+
+    // Everything below exists once _popupBuilt is set.
+    private Func<O5ColorPicker, PopupParts>? _buildPopup;
+    private bool _popupBuilt;
+    private RectTransform _popupRect = null!;
+    private GameObject _popup = null!;
+    private GameObject _popupBlocker = null!;
+    private CanvasGroup _popupCanvas = null!;
+    private Canvas? _popupNestedCanvas;
+    private GameObject _body = null!;
+    private RectTransform _bodyRect = null!;
+    private CanvasGroup _bodyCanvas = null!;
+    private RectTransform _wheelRect = null!;
+    private Image _wheelImage = null!;
+    private RectTransform _hueHandle = null!;
+    private RectTransform _colorHandle = null!;
+    private O5Slider[] _sliders = Array.Empty<O5Slider>();
+    private Image _rgbModeBackground = null!;
+    private Image _hsvModeBackground = null!;
+    private Image? _oklchModeBackground;
+    private TMPro.TextMeshProUGUI _rgbModeLabel = null!;
+    private TMPro.TextMeshProUGUI _hsvModeLabel = null!;
+    private TMPro.TextMeshProUGUI? _oklchModeLabel;
+    private Texture2D? _texture;
+    private Sprite? _textureSprite;
+    private Texture2D? _liveTexture;
+    private Sprite? _liveSprite;
+    private Color32[]? _livePixels;
+    private float[]? _maxChromaByX;
 
     private float _hue;
     private float _saturation;
@@ -97,6 +123,11 @@ public sealed class O5ColorPicker : O5Object {
     private Color? _pendingHexColor;
     private O5ColorMode _mode;
     private DragTarget _dragTarget;
+    // A wheel or channel drag is running: the texture is redrawn small and the fields follow without tweens.
+    private bool _live;
+    private bool _textureLive;
+    private bool _texturePending;
+    private int _textureFrame = -1;
     private ITweenHandle? _popupTween, _popupFadeTween, _validationTween;
 
     private enum DragTarget { None, Hue, Triangle }
@@ -173,30 +204,51 @@ public sealed class O5ColorPicker : O5Object {
         Image? oklchModeBackground,
         TMPro.TextMeshProUGUI? oklchModeLabel,
         O5ColorPickerOptions? options = null
+    ) : this(
+        ctx, id, rect, canvasRect, canvasCamera, preview, previewLabel, hexInput, sharedOutline,
+        _ => new PopupParts {
+            Body = body,
+            BodyCanvas = bodyCanvas,
+            Wheel = wheelRect,
+            HueHandle = hueHandle,
+            ColorHandle = colorHandle,
+            Sliders = sliders,
+            RgbBackground = rgbModeBackground,
+            RgbLabel = rgbModeLabel,
+            HsvBackground = hsvModeBackground,
+            HsvLabel = hsvModeLabel,
+            OklchBackground = oklchModeBackground,
+            OklchLabel = oklchModeLabel,
+        },
+        options
+    ) {
+        // The visuals already exist, so move them into the popup right away.
+        EnsurePopup();
+    }
+
+    /// <summary>Creates a color picker whose popup is built by <paramref name="buildPopup"/> on first open.</summary>
+    internal O5ColorPicker(
+        O5Context ctx,
+        string id,
+        RectTransform rect,
+        RectTransform canvasRect,
+        Camera? canvasCamera,
+        Image preview,
+        TMPro.TextMeshProUGUI previewLabel,
+        O5InputField hexInput,
+        Image sharedOutline,
+        Func<O5ColorPicker, PopupParts> buildPopup,
+        O5ColorPickerOptions? options
     ) : base(ctx, id, rect) {
         options ??= new O5ColorPickerOptions();
         _canvasRect = canvasRect;
         _canvasCamera = canvasCamera;
-        _body = body;
-        _bodyCanvas = bodyCanvas;
         _preview = preview;
         _previewLabel = previewLabel;
-        _wheelRect = wheelRect;
-        _hueHandle = hueHandle;
-        _colorHandle = colorHandle;
-        _sliders = sliders;
-        _rgbModeBackground = rgbModeBackground;
-        _rgbModeLabel = rgbModeLabel;
-        _hsvModeBackground = hsvModeBackground;
-        _hsvModeLabel = hsvModeLabel;
-        _oklchModeBackground = oklchModeBackground;
-        _oklchModeLabel = oklchModeLabel;
         _hexInput = hexInput;
         _hexOutline = sharedOutline;
+        _buildPopup = buildPopup;
         // The picker's own fields follow the picker; only the picker itself shows outside changes.
-        foreach (var slider in sliders) {
-            slider.FlashOnExternalChange = false;
-        }
         if (hexInput != null) {
             hexInput.FlashOnExternalChange = false;
         }
@@ -204,25 +256,46 @@ public sealed class O5ColorPicker : O5Object {
         OnComplete = options.OnComplete;
         DefaultValue = options.DefaultValue;
 
-        _popup = new GameObject("ColorPickerPopup");
-        _popup.transform.SetParent(canvasRect, false);
-        _popupRect = _popup.AddComponent<RectTransform>();
-        _popupRect.anchorMin = new Vector2(0.5f, 0.5f);
-        _popupRect.anchorMax = new Vector2(0.5f, 0.5f);
-        _popupRect.pivot = new Vector2(0f, 1f);
-        _popupRect.sizeDelta = new Vector2(PopupWidth, PopupHeight);
-        _popupCanvas = _popup.AddComponent<CanvasGroup>();
+        Set(options.Value, false);
+        RegisterTick();
+        OnDisposed += () => {
+            O5Canvas.RemoveNested(_popupNestedCanvas);
+            if (_popup) {
+                _popup.SetActive(false);
+                UnityEngine.Object.Destroy(_popup);
+            }
 
-        RectTransform bodyTransform = body.GetComponent<RectTransform>();
-        bodyTransform.SetParent(_popupRect, false);
-        _bodyRect = bodyTransform;
-        _bodyRect.anchorMin = new Vector2(0f, 1f);
-        _bodyRect.anchorMax = new Vector2(1f, 1f);
-        _bodyRect.pivot = new Vector2(0.5f, 1f);
-        _bodyRect.offsetMin = new Vector2(12f, -566f);
-        _bodyRect.offsetMax = new Vector2(-12f, -12f);
+            if (_popupBlocker) {
+                UnityEngine.Object.Destroy(_popupBlocker);
+            }
+        };
+    }
 
-        _popupBlocker = CreatePopupBlocker(canvasRect);
+    private void EnsurePopup() {
+        if (_popupBuilt || _buildPopup == null) {
+            return;
+        }
+
+        PopupParts parts = _buildPopup(this);
+        _buildPopup = null;
+        _body = parts.Body;
+        _bodyCanvas = parts.BodyCanvas;
+        _wheelRect = parts.Wheel;
+        _wheelImage = parts.Wheel.GetComponent<Image>();
+        _hueHandle = parts.HueHandle;
+        _colorHandle = parts.ColorHandle;
+        _sliders = parts.Sliders;
+        _rgbModeBackground = parts.RgbBackground;
+        _rgbModeLabel = parts.RgbLabel;
+        _hsvModeBackground = parts.HsvBackground;
+        _hsvModeLabel = parts.HsvLabel;
+        _oklchModeBackground = parts.OklchBackground;
+        _oklchModeLabel = parts.OklchLabel;
+        foreach (var slider in _sliders) {
+            slider.FlashOnExternalChange = false;
+        }
+
+        _popupBlocker = CreatePopupBlocker(_canvasRect);
         _popupBlocker.SetActive(false);
         var blockerEvents = _popupBlocker.AddComponent<OventHandler>();
         blockerEvents.OnClick += button => {
@@ -231,28 +304,36 @@ public sealed class O5ColorPicker : O5Object {
             }
         };
 
-        _texture = new Texture2D(TextureSize, TextureSize, TextureFormat.RGBA32, false) {
-            name = $"ColorPicker_{id}",
+        _popup = new GameObject("ColorPickerPopup");
+        _popup.transform.SetParent(_canvasRect, false);
+        _popupRect = _popup.AddComponent<RectTransform>();
+        _popupNestedCanvas = O5Canvas.AddNested(_popup);
+        _popupRect.anchorMin = new Vector2(0.5f, 0.5f);
+        _popupRect.anchorMax = new Vector2(0.5f, 0.5f);
+        _popupRect.pivot = new Vector2(0f, 1f);
+        _popupRect.sizeDelta = new Vector2(PopupWidth, PopupHeight);
+        _popupCanvas = _popup.AddComponent<CanvasGroup>();
+
+        _bodyRect = _body.GetComponent<RectTransform>();
+        _bodyRect.SetParent(_popupRect, false);
+        _bodyRect.anchorMin = new Vector2(0f, 1f);
+        _bodyRect.anchorMax = new Vector2(1f, 1f);
+        _bodyRect.pivot = new Vector2(0.5f, 1f);
+        _bodyRect.offsetMin = new Vector2(12f, -566f);
+        _bodyRect.offsetMax = new Vector2(-12f, -12f);
+
+        _popupBuilt = true;
+        SetMode(_mode);
+        SetExpanded(false, true);
+    }
+
+    private (Texture2D Texture, Sprite Sprite) CreateTexture(int size) {
+        var texture = new Texture2D(size, size, TextureFormat.RGBA32, false) {
+            name = $"ColorPicker_{Id}",
             filterMode = FilterMode.Bilinear,
             wrapMode = TextureWrapMode.Clamp
         };
-        _textureSprite = Sprite.Create(_texture, new Rect(0f, 0f, TextureSize, TextureSize), new Vector2(0.5f, 0.5f), 100f);
-        wheelRect.GetComponent<Image>().sprite = _textureSprite;
-
-        Set(options.Value, false);
-        SetMode(O5ColorMode.Rgb);
-        SetExpanded(false, true);
-        RegisterTick();
-        OnDisposed += () => {
-            _popup?.SetActive(false);
-            if (_popup) {
-                UnityEngine.Object.Destroy(_popup);
-            }
-
-            if (_popupBlocker) {
-                UnityEngine.Object.Destroy(_popupBlocker);
-            }
-        };
+        return (texture, Sprite.Create(texture, new Rect(0f, 0f, size, size), new Vector2(0.5f, 0.5f), 100f));
     }
 
     /// <summary>Flips the popup open state.</summary>
@@ -279,8 +360,16 @@ public sealed class O5ColorPicker : O5Object {
 
     /// <inheritdoc/>
     public override void Tick() {
-        if (!IsDisposed && Expanded) {
-            PositionPopup();
+        if (IsDisposed || !Expanded) {
+            return;
+        }
+
+        PositionPopup();
+        // Covers a missed pointer-up and channel drags, whose release the slider handles.
+        if (_live && !O5Input.GetMouseButton(0)) {
+            EndLive();
+        } else if (_texturePending && _textureFrame != Time.frameCount) {
+            UpdateTexture();
         }
     }
 
@@ -292,9 +381,17 @@ public sealed class O5ColorPicker : O5Object {
             return;
         }
 
+        if (expanded) {
+            EnsurePopup();
+        }
         _popupTween?.Kill();
         Expanded = expanded;
+        if (!_popupBuilt) {
+            return;
+        }
+
         if (expanded) {
+            _live = false;
             PositionPopup();
             _popup.SetActive(true);
             _popupBlocker.SetActive(true);
@@ -307,6 +404,7 @@ public sealed class O5ColorPicker : O5Object {
             _body.SetActive(true);
             Canvas.ForceUpdateCanvases();
             LayoutRebuilder.ForceRebuildLayoutImmediate(_bodyRect);
+            UpdateSliderValues(true);
             UpdateTexture();
             UpdateHandles();
             _bodyCanvas.alpha = 1f;
@@ -318,6 +416,9 @@ public sealed class O5ColorPicker : O5Object {
 
             PlayPopupAnimation(true);
         } else {
+            bool commit = _dragTarget != DragTarget.None;
+            _dragTarget = DragTarget.None;
+            _live = false;
             _bodyCanvas.interactable = false;
             _bodyCanvas.blocksRaycasts = false;
             _popupCanvas.interactable = false;
@@ -328,6 +429,9 @@ public sealed class O5ColorPicker : O5Object {
                 _body.SetActive(false);
                 _bodyCanvas.alpha = 0f;
                 _popupCanvas.alpha = 0f;
+                if (commit) {
+                    OnComplete?.Invoke(Value);
+                }
                 return;
             }
 
@@ -347,6 +451,10 @@ public sealed class O5ColorPicker : O5Object {
                 bodyCanvas.alpha = 0f;
                 canvas.alpha = 0f;
             });
+            if (commit) {
+                OnComplete?.Invoke(Value);
+            }
+            return;
         }
 
         _bodyCanvas.interactable = expanded;
@@ -473,6 +581,10 @@ public sealed class O5ColorPicker : O5Object {
 
         var theme = Ctx.Theme;
         _mode = mode;
+        if (!_popupBuilt) {
+            return;
+        }
+
         ApplyModeTabColors(theme);
 
         string[] labels;
@@ -521,7 +633,7 @@ public sealed class O5ColorPicker : O5Object {
             _sliders[i].SetDefaultValue(DefaultValue.HasValue ? defaults[i] : null, true);
         }
 
-        UpdateSliderValues();
+        UpdateSliderValues(false);
         UpdateTexture();
         UpdateHandles();
     }
@@ -530,6 +642,12 @@ public sealed class O5ColorPicker : O5Object {
     /// <param name="channel">Channel index.</param>
     /// <param name="value">Channel value in the active mode's range.</param>
     public void SetChannel(int channel, double value) {
+        if (IsDisposed) {
+            return;
+        }
+
+        // Typing and wheel steps arrive with the button up and redraw at full size.
+        _live |= Expanded && O5Input.GetMouseButton(0);
         if (_mode == O5ColorMode.Rgb) {
             double clamped = MathCompat.Clamp(value, 0d, 1d);
             Color color = Value;
@@ -617,6 +735,7 @@ public sealed class O5ColorPicker : O5Object {
                 return;
             }
 
+            _live = true;
             _dragTarget = v <= (OklchHueBarYMax + OklchChartYMin) * 0.5f
                 ? DragTarget.Hue
                 : DragTarget.Triangle;
@@ -629,6 +748,7 @@ public sealed class O5ColorPicker : O5Object {
             return;
         }
 
+        _live = true;
         _dragTarget = distance >= RingInner - 0.03f ? DragTarget.Hue : DragTarget.Triangle;
         ApplyPointer(normalized);
     }
@@ -651,7 +771,21 @@ public sealed class O5ColorPicker : O5Object {
         }
 
         _dragTarget = DragTarget.None;
+        EndLive();
         OnComplete?.Invoke(Value);
+    }
+
+    /// <summary>Redraws at full size what a drag showed in reduced form.</summary>
+    internal void EndLive() {
+        if (!_live) {
+            return;
+        }
+
+        _live = false;
+        if (_popupBuilt && !IsDisposed) {
+            _hexInput.UpdateVisual(true);
+            UpdateTexture();
+        }
     }
 
     private bool TryGetPointerPosition(BaseEventData data, out Vector2 normalized) {
@@ -773,10 +907,13 @@ public sealed class O5ColorPicker : O5Object {
     private void UpdateVisuals() {
         _preview.color = Value;
         UpdateLabelColor(Value);
-        UpdateSliderValues();
         SetHexText();
-        UpdateTexture();
-        UpdateHandles();
+        // A closed popup catches up when it opens.
+        if (_popupBuilt && Expanded) {
+            UpdateSliderValues(_live);
+            UpdateTexture();
+            UpdateHandles();
+        }
     }
 
     private void UpdateLabelColor(Color background) {
@@ -856,14 +993,25 @@ public sealed class O5ColorPicker : O5Object {
         }
     }
 
-    private void UpdateSliderValues() {
-        double[] values = _mode switch {
-            O5ColorMode.Hsv => [_hue, _saturation, _brightness, Value.a],
-            O5ColorMode.Oklch => [_oklchL, _oklchC, _oklchH * 360f, Value.a],
-            _ => [Value.r, Value.g, Value.b, Value.a],
+    private double ChannelValue(int channel) {
+        if (channel == 3) {
+            return Value.a;
+        }
+
+        return _mode switch {
+            O5ColorMode.Hsv => channel switch { 0 => _hue, 1 => _saturation, _ => _brightness },
+            O5ColorMode.Oklch => channel switch { 0 => _oklchL, 1 => _oklchC, _ => _oklchH * 360f },
+            _ => channel switch { 0 => Value.r, 1 => Value.g, _ => Value.b },
         };
+    }
+
+    private void UpdateSliderValues(bool snap) {
         for (int i = 0; i < _sliders.Length; i++) {
-            _sliders[i].Set(values[i], false);
+            if (snap) {
+                _sliders[i].SetSilent(ChannelValue(i));
+            } else {
+                _sliders[i].Set(ChannelValue(i), false);
+            }
         }
 
         if (_mode == O5ColorMode.Hsv) {
@@ -882,7 +1030,11 @@ public sealed class O5ColorPicker : O5Object {
         string value = ColorUtility.ToHtmlStringRGBA(Value);
 #endif
         _suppressHex = true;
-        _hexInput.Set(value, false);
+        if (_live) {
+            _hexInput.Core.SetValue(value, false);
+        } else {
+            _hexInput.Set(value, false);
+        }
         _suppressHex = false;
     }
 
@@ -1007,28 +1159,67 @@ public sealed class O5ColorPicker : O5Object {
     }
 
     private void UpdateTexture() {
-        if (!Expanded) {
+        if (!Expanded || !_popupBuilt) {
             return;
         }
         bool isOklch = _mode == O5ColorMode.Oklch;
         float activeHue = isOklch ? _oklchH : _hue;
         float hueThreshold = isOklch ? 0.25f : 0.5f;
-        if (_renderedHue >= 0f && _renderedOklch == isOklch && Math.Abs(Mathf.DeltaAngle(_renderedHue * 360f, activeHue * 360f)) < hueThreshold) {
+        bool sameHue = _renderedHue >= 0f && _renderedOklch == isOklch
+            && Math.Abs(Mathf.DeltaAngle(_renderedHue * 360f, activeHue * 360f)) < hueThreshold;
+        if (sameHue && (_live || !_textureLive)) {
+            _texturePending = false;
             return;
         }
 
+        // At most one redraw per frame while dragging; Tick picks up the rest.
+        if (_live && _textureFrame == Time.frameCount) {
+            _texturePending = true;
+            return;
+        }
+
+        _texturePending = false;
+        _textureFrame = Time.frameCount;
+        _textureLive = _live;
         _renderedHue = activeHue;
         _renderedOklch = isOklch;
+
+        int size = _live ? LiveTextureSize : TextureSize;
+        Color32[] pixels = _live
+            ? _livePixels ??= new Color32[LiveTextureSize * LiveTextureSize]
+            : Ctx.GetColorPickerBuffer(TextureSize * TextureSize);
         if (isOklch) {
-            RenderOklchTexture();
+            RenderOklchTexture(pixels, size);
+        } else if (_live) {
+            RenderHsvLive(pixels);
         } else {
-            RenderHsvTexture();
+            RenderHsvTexture(pixels);
+        }
+
+        if (_live) {
+            if (_liveTexture == null) {
+                (_liveTexture, _liveSprite) = CreateTexture(LiveTextureSize);
+            }
+            Upload(_liveTexture, _liveSprite!, pixels);
+        } else {
+            if (_texture == null) {
+                (_texture, _textureSprite) = CreateTexture(TextureSize);
+            }
+            Upload(_texture, _textureSprite!, pixels);
         }
     }
 
-    private void RenderHsvTexture() {
+    private void Upload(Texture2D texture, Sprite sprite, Color32[] pixels) {
+        texture.SetPixels32(pixels);
+        texture.Apply(false, false);
+        if (_wheelImage.sprite != sprite) {
+            _wheelImage.sprite = sprite;
+        }
+    }
+
+    private void RenderHsvTexture(Color32[] pixels) {
         Color32[] ringBase = GetHsvRingBase();
-        Array.Copy(ringBase, _pixels, _pixels.Length);
+        Array.Copy(ringBase, pixels, pixels.Length);
 
         Color32 hueC32 = HsvToColor32(_hue, 1f, 1f);
         float hr = hueC32.r;
@@ -1049,7 +1240,7 @@ public sealed class O5ColorPicker : O5Object {
                 if (Barycentric(new Vector2(px, py), huePoint, whitePoint, blackPoint, out Vector3 weights)) {
                     float wx = weights.x;
                     float wy = weights.y * 255f;
-                    _pixels[row + x] = new Color32(
+                    pixels[row + x] = new Color32(
                         (byte)Math.Min(255, Math.Max(0, (int)((hr * wx) + wy + 0.5f))),
                         (byte)Math.Min(255, Math.Max(0, (int)((hg * wx) + wy + 0.5f))),
                         (byte)Math.Min(255, Math.Max(0, (int)((hb * wx) + wy + 0.5f))),
@@ -1058,20 +1249,60 @@ public sealed class O5ColorPicker : O5Object {
                 }
             }
         }
-
-        _texture.SetPixels32(_pixels);
-        _texture.Apply(false, false);
     }
 
-    private void RenderOklchTexture() {
-        Array.Clear(_pixels, 0, _pixels.Length);
+    // Small version for dragging. Bilinear upscaling blends neighbouring texels, so edges carry coverage in alpha
+    // and the texels outside them keep the shape's color instead of black.
+    private void RenderHsvLive(Color32[] pixels) {
+        const int size = LiveTextureSize;
+        Color32 hueC32 = HsvToColor32(_hue, 1f, 1f);
+        Vector2 huePoint = Direction(_hue) * TriangleRadius;
+        Vector2 whitePoint = Direction(_hue + (1f / 3f)) * TriangleRadius;
+        Vector2 blackPoint = Direction(_hue - (1f / 3f)) * TriangleRadius;
+        const float ringSplit = (TriangleRadius + RingInner) * 0.5f;
+        // A barycentric weight is the distance to an edge over the triangle's height.
+        const float weightToTexels = 1.5f * TriangleRadius * size;
+
+        for (int y = 0; y < size; y++) {
+            float py = ((y + 0.5f) / size) - 0.5f;
+            for (int x = 0; x < size; x++) {
+                float px = ((x + 0.5f) / size) - 0.5f;
+                float dist = Mathf.Sqrt((px * px) + (py * py));
+                float coverage;
+                Color32 c;
+                if (dist > ringSplit) {
+                    coverage = Mathf.Clamp01(((dist - RingInner) * size) + 0.5f) * Mathf.Clamp01(((RingOuter - dist) * size) + 0.5f);
+                    float angle = (float)(Math.Atan2(py, px) / (Math.PI * 2.0));
+                    c = HsvToColor32(angle < 0f ? angle + 1f : angle, 1f, 1f);
+                } else {
+                    Barycentric(new Vector2(px, py), huePoint, whitePoint, blackPoint, out Vector3 w);
+                    coverage = Mathf.Clamp01((Math.Min(w.x, Math.Min(w.y, w.z)) * weightToTexels) + 0.5f);
+                    float wx = Math.Max(0f, w.x);
+                    float wy = Math.Max(0f, w.y);
+                    float sum = wx + wy + Math.Max(0f, w.z);
+                    wx /= sum;
+                    wy = wy / sum * 255f;
+                    c = new Color32(
+                        (byte)Math.Min(255f, (hueC32.r * wx) + wy + 0.5f),
+                        (byte)Math.Min(255f, (hueC32.g * wx) + wy + 0.5f),
+                        (byte)Math.Min(255f, (hueC32.b * wx) + wy + 0.5f),
+                        255);
+                }
+                c.a = (byte)((coverage * 255f) + 0.5f);
+                pixels[(y * size) + x] = c;
+            }
+        }
+    }
+
+    private void RenderOklchTexture(Color32[] pixels, int size) {
+        Array.Clear(pixels, 0, pixels.Length);
 
         const float uMin = OklchPadX;
         const float uMax = 1f - OklchPadX;
         const float spanX = uMax - uMin;
         const float chartSpanY = OklchChartYMax - OklchChartYMin;
-        const float pixelStep = 1f / TextureSize;
-        const float aaMask = pixelStep * 1.25f;
+        float pixelStep = 1f / size;
+        float aaMask = pixelStep * 1.25f;
         const float bgR = 20f;
         const float bgG = 20f;
         const float bgB = 26f;
@@ -1081,15 +1312,17 @@ public sealed class O5ColorPicker : O5Object {
         float cosH = (float)Math.Cos(rad);
         float sinH = (float)Math.Sin(rad);
 
-        for (int x = 0; x < TextureSize; x++) {
+        float[] maxChromaByX = _maxChromaByX ??= new float[TextureSize];
+        for (int x = 0; x < size; x++) {
             float u = (x + 0.5f) * pixelStep;
             float l = Mathf.Clamp01((u - uMin) / spanX);
-            _maxChromaByX[x] = O5Palette.MaxSrgbChroma(l, cosH, sinH);
+            maxChromaByX[x] = O5Palette.MaxSrgbChroma(l, cosH, sinH);
         }
 
-        float aaC = (OklchMaxChroma / (chartSpanY * TextureSize)) * 1.5f;
+        float aaC = (OklchMaxChroma / (chartSpanY * size)) * 1.5f;
 
-        for (int y = 0; y < TextureSize; y++) {
+        int stripStep = TextureSize / size;
+        for (int y = 0; y < size; y++) {
             float v = (y + 0.5f) * pixelStep;
             bool inChartBand = v >= OklchChartYMin - pixelStep && v <= OklchChartYMax + pixelStep;
             bool inHueBand = !inChartBand && v >= OklchHueBarYMin - pixelStep && v <= OklchHueBarYMax + pixelStep;
@@ -1097,32 +1330,32 @@ public sealed class O5ColorPicker : O5Object {
                 continue;
             }
 
-            int rowOffset = y * TextureSize;
+            int rowOffset = y * size;
             if (inHueBand) {
-                for (int x = 0; x < TextureSize; x++) {
+                for (int x = 0; x < size; x++) {
                     float u = (x + 0.5f) * pixelStep;
                     float mask = RoundedRectAlpha(u, v, uMin, uMax, OklchHueBarYMin, OklchHueBarYMax, OklchHueCorner, aaMask);
                     if (mask <= 0f) {
                         continue;
                     }
-                    Color32 strip = OklchHueStripLut[x];
+                    Color32 strip = OklchHueStripLut[(x * stripStep) + (stripStep / 2)];
                     strip.a = (byte)Mathf.RoundToInt(255f * mask);
-                    _pixels[rowOffset + x] = strip;
+                    pixels[rowOffset + x] = strip;
                 }
                 continue;
             }
 
             float rawC = Mathf.Clamp01((v - OklchChartYMin) / chartSpanY) * OklchMaxChroma;
-            for (int x = 0; x < TextureSize; x++) {
+            for (int x = 0; x < size; x++) {
                 float u = (x + 0.5f) * pixelStep;
                 float mask = RoundedRectAlpha(u, v, uMin, uMax, OklchChartYMin, OklchChartYMax, OklchChartCorner, aaMask);
                 if (mask <= 0f) {
                     continue;
                 }
 
-                float maxC = _maxChromaByX[x];
+                float maxC = maxChromaByX[x];
                 if (rawC > maxC + aaC) {
-                    _pixels[rowOffset + x] = new Color32((byte)bgR, (byte)bgG, (byte)bgB, (byte)Mathf.RoundToInt(bgA * mask));
+                    pixels[rowOffset + x] = new Color32((byte)bgR, (byte)bgG, (byte)bgB, (byte)Mathf.RoundToInt(bgA * mask));
                     continue;
                 }
 
@@ -1142,20 +1375,17 @@ public sealed class O5ColorPicker : O5Object {
                 }
 
                 if (rawC <= maxC) {
-                    _pixels[rowOffset + x] = new Color32(r, g, b, (byte)Mathf.RoundToInt(255f * mask));
+                    pixels[rowOffset + x] = new Color32(r, g, b, (byte)Mathf.RoundToInt(255f * mask));
                 } else {
                     float cov = Mathf.Clamp01(1f - ((rawC - maxC) / aaC));
                     byte cr = (byte)Mathf.RoundToInt(bgR + ((r - bgR) * cov));
                     byte cg = (byte)Mathf.RoundToInt(bgG + ((g - bgG) * cov));
                     byte cb = (byte)Mathf.RoundToInt(bgB + ((b - bgB) * cov));
                     float ca = bgA + ((255f - bgA) * cov);
-                    _pixels[rowOffset + x] = new Color32(cr, cg, cb, (byte)Mathf.RoundToInt(ca * mask));
+                    pixels[rowOffset + x] = new Color32(cr, cg, cb, (byte)Mathf.RoundToInt(ca * mask));
                 }
             }
         }
-
-        _texture.SetPixels32(_pixels);
-        _texture.Apply(false, false);
     }
 
     private static float RoundedRectAlpha(float u, float v, float xMin, float xMax, float yMin, float yMax, float radius, float aa) {
@@ -1246,6 +1476,7 @@ public sealed class O5ColorPicker : O5Object {
 
     /// <inheritdoc/>
     protected override void OnThemeChanged(O5Theme prev, O5Theme next) {
+        UpdateLabelColor(Value);
         if (_body) {
             var bodyBg = _body.GetComponent<Image>();
             if (bodyBg) {
@@ -1277,8 +1508,12 @@ public sealed class O5ColorPicker : O5Object {
         }
 
         _hexInput.Dispose();
-        UnityEngine.Object.Destroy(_textureSprite);
-        UnityEngine.Object.Destroy(_texture);
+        foreach (UnityEngine.Object? owned in new UnityEngine.Object?[] { _textureSprite, _texture, _liveSprite, _liveTexture }) {
+            if (owned != null) {
+                UnityEngine.Object.Destroy(owned);
+            }
+        }
+        _buildPopup = null;
         base.Dispose();
     }
 }

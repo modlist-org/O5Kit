@@ -40,8 +40,7 @@ public static partial class O5Factory {
         clipRect.offsetMin = Vector2.zero;
         clipRect.offsetMax = Vector2.zero;
         Image clipImg = fillClip.AddComponent<Image>();
-        clipImg.sprite = ctx.Sprites.RoundedControl;
-        clipImg.type = Image.Type.Sliced;
+        SetSliced(ctx, clipImg, ctx.Sprites.RoundedControl);
         clipImg.raycastTarget = false;
         fillClip.AddComponent<Mask>().showMaskGraphic = false;
 
@@ -57,6 +56,7 @@ public static partial class O5Factory {
 
         TMPro.TextMeshProUGUI label = ControlText(ctx, rect, ctx.Theme.FontSizeBody);
         label.text = options.Label;
+        label.raycastTarget = false;
         label.alignment = TMPro.TextAlignmentOptions.Left;
 
         GameObject inputObj = new("ValueInput");
@@ -82,6 +82,7 @@ public static partial class O5Factory {
         previewLabel.verticalAlignment = TMPro.VerticalAlignmentOptions.Middle;
         previewLabel.font = ctx.Fonts.Monospace;
         previewLabel.color = ctx.Theme.TextDim;
+        previewLabel.raycastTarget = false;
 
         TMPro.TMP_InputField inputField = inputObj.AddComponent<TMPro.TMP_InputField>();
         var textComp = ControlText(ctx, inputObj.transform, ctx.Theme.FontSizeBody);
@@ -93,13 +94,14 @@ public static partial class O5Factory {
         textComp.alignment = TMPro.TextAlignmentOptions.Right;
         textComp.verticalAlignment = TMPro.VerticalAlignmentOptions.Middle;
         textComp.font = ctx.Fonts.Monospace;
+        textComp.raycastTarget = false;
 
         inputField.textComponent = textComp;
         inputField.textViewport = inputRect;
 
         Image fillImg = fill.AddComponent<Image>();
-        fillImg.sprite = ctx.Sprites.RoundedControl;
-        fillImg.type = Image.Type.Sliced;
+        SetSliced(ctx, fillImg, ctx.Sprites.RoundedControl);
+        fillImg.raycastTarget = false;
         fill.AddComponent<Mask>().showMaskGraphic = true;
 
         GameObject changeUp = AddSmallChangedCircle(ctx, fillRect);
@@ -125,8 +127,6 @@ public static partial class O5Factory {
         sliderRef = slider;
         inputObj.SetActive(true);
 
-        Transform? canvasRoot = parent.GetComponentInParent<Canvas>()?.transform;
-
         var ovent = rect.gameObject.AddComponent<OventHandler>();
         ovent.OnDisabled += slider.ResetShake;
         ovent.OnClick += e => {
@@ -148,6 +148,7 @@ public static partial class O5Factory {
 
         bool isDragging = false;
         bool blockerAcquired = false;
+        float dragScale = 1f;
         double cachedValue = 0d;
         Vector2Int resetPos = Vector2Int.zero;
         Vector2 previousMousePos = Vector2.zero;
@@ -155,6 +156,7 @@ public static partial class O5Factory {
         Vector2? warpedFrom = null;
 
         void EndDragCleanup(bool restoreCursor) {
+            slider.IsDragging = false;
             if (restoreCursor) {
                 O5Input.OSMousePosition = resetPos;
                 Cursor.visible = true;
@@ -174,7 +176,10 @@ public static partial class O5Factory {
                 }
 
                 isDragging = true;
+                slider.IsDragging = true;
                 cachedValue = slider.Value;
+                Canvas? canvas = rect.GetComponentInParent<Canvas>();
+                dragScale = canvas != null ? canvas.rootCanvas.scaleFactor : 1f;
 
                 if (EventSystem.current) {
                     EventSystem.current.SetSelectedGameObject(null);
@@ -205,7 +210,7 @@ public static partial class O5Factory {
                     if (options.DragStep.HasValue) {
                         cachedValue += mousePixelDelta.x * options.DragStep.Value * ctx.Config.SliderSensitivity;
                     } else {
-                        float finalPixelWidth = inputRect.rect.width * (canvasRoot?.GetComponent<Canvas>()?.scaleFactor ?? 1f);
+                        float finalPixelWidth = Math.Max(1f, inputRect.rect.width * dragScale);
                         cachedValue += mousePixelDelta.x * (slider.Max - slider.Min) * ctx.Config.SliderSensitivity / finalPixelWidth;
                     }
 

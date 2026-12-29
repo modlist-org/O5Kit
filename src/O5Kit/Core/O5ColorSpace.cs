@@ -155,16 +155,51 @@ public static class O5ColorSpace {
 
     private static float Clamp01(float v) => v < 0f ? 0f : (v > 1f ? 1f : v);
 
+    /// <summary>Frames between two rebuilds of a graphic's cached background chain.</summary>
+    internal const int ChainRefreshFrames = 60;
+
+    /// <summary>Frames over which unchanged opaque graphics are re-examined once.</summary>
+    internal const int RescanSlices = 8;
+
+    /// <summary>Fully opaque and fully transparent foregrounds blend the same in both color spaces.</summary>
+    internal static bool NeedsBlendTint(float combinedAlpha) => combinedAlpha > 0.001f && combinedAlpha < 0.999f;
+
+    /// <summary>Spreads <paramref name="key"/> over 0..<paramref name="period"/>-1. Hashed: instance ids and pointers share their low bits.</summary>
+    internal static int StaggerOffset(long key, int period)
+        => (int)((((ulong)key * 0x9E3779B97F4A7C15UL) >> 33) % (ulong)period);
+
+    /// <summary>True when slot <paramref name="index"/> belongs to the slice re-examined in <paramref name="frame"/>.</summary>
+    internal static bool IsRescanTurn(int index, int frame) => (index + frame) % RescanSlices == 0;
+
     // Isolated in a nested type so pure-.NET test hosts can exercise the color math
     // and IsLinear guard without loading UnityEngine.UI / UnityEngine.UIModule assemblies.
     private static class Runtime {
-        private readonly struct TrackedCanvas {
+        private const int GroupLookupFrames = 60;
+        private const int PruneFrames = 300;
+
+        /// <summary>A registered graphic and its sync state, at the graphic's index in <see cref="GraphicRegistry"/>.</summary>
+        private struct Slot {
+            public Graphic? Graphic;
+            public GraphicEntry? Entry;
+        }
+
+        private sealed class TrackedCanvas {
             public readonly Canvas Canvas;
-            public readonly float FallbackBgLuma;
+            public float FallbackBgLuma;
+
+            // Managed copy of the registry list. Comparing against it finds new graphics without a lookup per graphic.
+            public Slot[] Slots = new Slot[64];
+            public int Count;
+
+            // Alpha 0 on the canvas root hides everything below it.
+            public CanvasGroup? RootGroup;
+            public int GroupLookupFrame;
+            public bool Hidden;
 
             public TrackedCanvas(Canvas canvas, float fallbackBgLuma) {
                 Canvas = canvas;
                 FallbackBgLuma = fallbackBgLuma;
+                GroupLookupFrame = -GroupLookupFrames;
             }
         }
 
@@ -181,19 +216,32 @@ public static class O5ColorSpace {
         }
 
         private sealed class GraphicEntry {
+            // Identity: an id or pointer can be reused once its object is gone. On IL2CPP this also keeps
+            // the native object from being collected, so its pointer stays unique while the entry exists.
+            public readonly Graphic Graphic;
             public readonly CanvasRenderer? Cr;
             public readonly Mask? Mask;
             public readonly TMPro.TMP_Text? SubText;
             public readonly bool IsEmpty;
             public readonly bool IsRawImage;
+            public readonly int ChainStagger;
+#if IL2CPP
+            // Color sources readable as plain fields, skipping the interop call of the virtual getter.
+            private readonly TMPro.TMP_Text? _textColor;
+            private readonly bool _graphicColorField;
+#endif
+            /// <summary>A blend tint is applied. These entries sync every frame.</summary>
             public bool HasTint;
             public Color LastFg;
             public float LastBgLuma;
             public Color LastTint;
-            public int BgChainFrame = -1000;
+            public int BgChainFrame;
+            public bool ChainStale = true;
             public List<AncestorNode>? Ancestors;
 
-            public GraphicEntry(Graphic g) {
+            public GraphicEntry(Graphic g, long key) {
+                Graphic = g;
+                ChainStagger = StaggerOffset(key, ChainRefreshFrames);
                 IsEmpty = IsEmptyGraphic(g);
                 if (IsEmpty) {
                     return;
@@ -206,18 +254,34 @@ public static class O5ColorSpace {
                     SubText = sub.textComponent;
                 }
                 IsRawImage = AsGraphic<RawImage>(g) != null;
+#if IL2CPP
+                _textColor = SubText ?? AsGraphic<TMPro.TMP_Text>(g);
+                _graphicColorField = _textColor == null
+                    && (IsRawImage || AsGraphic<Image>(g) != null || AsGraphic<Text>(g) != null);
+#endif
             }
+
+            public Color ReadColor() {
+#if IL2CPP
+                if (_textColor is not null) {
+                    return _textColor.m_fontColor;
+                }
+                return _graphicColorField ? Graphic.m_Color : Graphic.color;
+#else
+                return SubText is not null ? SubText.color : Graphic.color;
+#endif
+            }
+
+            public bool IsRendererAlive => IsAlive(Cr);
         }
 
         private static readonly PropertyInfo? VertexColorGammaProp =
             typeof(Canvas).GetProperty("vertexColorAlwaysGammaSpace");
 
         private static readonly List<TrackedCanvas> Tracked = new();
-#if IL2CPP
-        private static readonly Dictionary<IntPtr, GraphicEntry> Entries = new();
-#else
-        private static readonly Dictionary<int, GraphicEntry> Entries = new();
-#endif
+        // Outlives slots: a graphic keeps its tint state while disabled or moved to another canvas.
+        private static readonly Dictionary<long, GraphicEntry> Entries = new();
+        private static readonly List<long> DeadKeys = new();
         private static readonly List<(float Luma, float Alpha)> AncestorLayers = new(16);
         private static bool _hooked;
         private static Canvas.WillRenderCanvases? _renderHook;
@@ -243,7 +307,7 @@ public static class O5ColorSpace {
             float clampedBg = Clamp01(fallbackBgLuma);
             for (int i = 0; i < Tracked.Count; i++) {
                 if (Tracked[i].Canvas != null && Tracked[i].Canvas.GetInstanceID() == id) {
-                    Tracked[i] = new TrackedCanvas(canvas, clampedBg);
+                    Tracked[i].FallbackBgLuma = clampedBg;
                     return;
                 }
             }
@@ -293,110 +357,192 @@ public static class O5ColorSpace {
         private static void SyncAll() {
             int frame = Time.frameCount;
             for (int i = Tracked.Count - 1; i >= 0; i--) {
-                TrackedCanvas entry = Tracked[i];
-                if (!entry.Canvas) {
+                TrackedCanvas tracked = Tracked[i];
+                if (!tracked.Canvas) {
                     Tracked.RemoveAt(i);
                     continue;
                 }
 
-                if (!entry.Canvas.isActiveAndEnabled) {
+                if (!tracked.Canvas.isActiveAndEnabled) {
                     continue;
                 }
 
-                SyncCanvas(entry.Canvas, entry.FallbackBgLuma, frame);
+                SyncCanvas(tracked, frame);
             }
 
             if (Tracked.Count == 0) {
                 EnsureHook(false);
                 Entries.Clear();
-            } else if (Entries.Count > 512 && frame - _lastPruneFrame >= 300) {
+            } else if (frame - _lastPruneFrame >= PruneFrames) {
                 _lastPruneFrame = frame;
                 PruneDeadEntries();
             }
         }
 
         private static void PruneDeadEntries() {
-#if IL2CPP
-            List<IntPtr>? dead = null;
-#else
-            List<int>? dead = null;
-#endif
             foreach (var kv in Entries) {
-                if (!kv.Value.IsEmpty && kv.Value.Cr == null) {
-                    dead ??= new();
-                    dead.Add(kv.Key);
+                if (!IsAlive(kv.Value.Graphic)) {
+                    DeadKeys.Add(kv.Key);
                 }
             }
-            if (dead != null) {
-                for (int i = 0; i < dead.Count; i++) {
-                    Entries.Remove(dead[i]);
-                }
+            for (int i = 0; i < DeadKeys.Count; i++) {
+                Entries.Remove(DeadKeys[i]);
             }
+            DeadKeys.Clear();
         }
 
-        private static void SyncCanvas(Canvas canvas, float fallbackBgLuma, int frame) {
-            var graphics = GraphicRegistry.GetGraphicsForCanvas(canvas);
+        private static void SyncCanvas(TrackedCanvas tracked, int frame) {
+            if (frame - tracked.GroupLookupFrame >= GroupLookupFrames) {
+                tracked.GroupLookupFrame = frame;
+                tracked.RootGroup = tracked.Canvas.GetComponent<CanvasGroup>();
+            }
+
+            if (tracked.RootGroup != null && tracked.RootGroup.enabled && tracked.RootGroup.alpha <= 0.001f) {
+                if (!tracked.Hidden) {
+                    tracked.Hidden = true;
+                    ClearTints(tracked);
+                }
+                return;
+            }
+            tracked.Hidden = false;
+
+            var graphics = GraphicRegistry.GetGraphicsForCanvas(tracked.Canvas);
             if (graphics == null) {
                 return;
             }
 
-            Transform canvasRoot = canvas.transform;
 #if IL2CPP
             var col = graphics.TryCast<Il2CppSystem.Collections.Generic.ICollection<Graphic>>();
             int count = col != null ? col.Count : 0;
-            for (int i = 0; i < count; i++) {
-                Graphic g = graphics[i];
-                if (g != null && g.isActiveAndEnabled) {
-                    SyncGraphic(g, canvasRoot, fallbackBgLuma, frame);
+            bool reload = count != tracked.Count;
+            // Reading the list costs an interop call per element, so it is reread when its length or its last
+            // element (additions append) changed, and otherwise verified one slice per frame.
+            if (!reload && count > 0) {
+                reload = !Holds(tracked.Slots[count - 1], graphics[count - 1]);
+                for (int i = 0; i < count && !reload; i++) {
+                    reload = IsRescanTurn(i, frame) && !Holds(tracked.Slots[i], graphics[i]);
                 }
             }
 #else
-            for (int i = 0; i < graphics.Count; i++) {
-                Graphic g = graphics[i];
-                if (g != null && g.isActiveAndEnabled) {
-                    SyncGraphic(g, canvasRoot, fallbackBgLuma, frame);
+            int count = graphics.Count;
+            const bool reload = true;
+#endif
+            if (tracked.Slots.Length < count) {
+                Array.Resize(ref tracked.Slots, Math.Max(count, tracked.Slots.Length * 2));
+            }
+            for (int i = count; i < tracked.Count; i++) {
+                tracked.Slots[i] = default;
+            }
+            tracked.Count = count;
+
+            Slot[] slots = tracked.Slots;
+            for (int i = 0; i < count; i++) {
+                bool rescan = IsRescanTurn(i, frame);
+                if (reload) {
+                    Graphic g = graphics[i];
+                    if (!Holds(slots[i], g)) {
+                        slots[i] = Bind(g);
+                        rescan = true;
+                    }
+                }
+
+                GraphicEntry? entry = slots[i].Entry;
+                if (entry == null || entry.IsEmpty || !entry.IsRendererAlive) {
+                    continue;
+                }
+
+                // Tinted graphics follow their background every frame. For the rest one alpha check per frame
+                // catches the moment a fade starts, and the full pass runs on their slice only.
+                if (!entry.HasTint && !rescan && !NeedsBlendTint(CombinedAlpha(entry))) {
+                    continue;
+                }
+
+                if (entry.Graphic.isActiveAndEnabled) {
+                    SyncGraphic(entry, tracked.FallbackBgLuma, frame);
                 }
             }
+        }
+
+        private static bool Holds(in Slot slot, Graphic? g) {
+#if IL2CPP
+            return slot.Graphic is not null && g is not null && slot.Graphic.Pointer == g.Pointer;
+#else
+            return ReferenceEquals(slot.Graphic, g);
 #endif
         }
 
-        private static void SyncGraphic(Graphic g, Transform canvasRoot, float fallbackBgLuma, int frame) {
+        private static Slot Bind(Graphic? g) {
+            if (g == null) {
+                return default;
+            }
+
 #if IL2CPP
-            IntPtr key = g.Pointer;
+            long key = g.Pointer.ToInt64();
 #else
-            int key = g.GetInstanceID();
+            long key = g.GetInstanceID();
 #endif
-            if (!Entries.TryGetValue(key, out GraphicEntry? entry)) {
-                entry = new GraphicEntry(g);
+            if (!Entries.TryGetValue(key, out GraphicEntry? entry) || !IsSame(entry.Graphic, g)) {
+                entry = new GraphicEntry(g, key);
                 Entries[key] = entry;
             }
 
-            if (entry.IsEmpty || entry.Cr == null) {
-                return;
-            }
+            // Registering again can mean a new parent.
+            entry.ChainStale = true;
+            return new Slot { Graphic = g, Entry = entry };
+        }
 
-            CanvasRenderer cr = entry.Cr;
+        private static bool IsSame(Graphic known, Graphic g) {
+#if IL2CPP
+            return IsAlive(known) && known.Pointer == g.Pointer;
+#else
+            return ReferenceEquals(known, g);
+#endif
+        }
+
+        private static bool IsAlive(UnityEngine.Object? o) {
+#if IL2CPP
+            // Same test as Unity's null check, as a field read.
+            return o is not null && o.m_CachedPtr != IntPtr.Zero;
+#else
+            return o != null;
+#endif
+        }
+
+        private static float CombinedAlpha(GraphicEntry entry)
+            => Clamp01(entry.ReadColor().a) * Clamp01(entry.Cr!.GetInheritedAlpha());
+
+        private static void ClearTints(TrackedCanvas tracked) {
+            for (int i = 0; i < tracked.Count; i++) {
+                GraphicEntry? entry = tracked.Slots[i].Entry;
+                if (entry != null && entry.HasTint && entry.IsRendererAlive) {
+                    ClearTint(entry);
+                }
+            }
+        }
+
+        private static void ClearTint(GraphicEntry entry) {
+            if (entry.HasTint) {
+                entry.Cr!.SetColor(Color.white);
+                entry.HasTint = false;
+            }
+        }
+
+        private static void SyncGraphic(GraphicEntry entry, float fallbackBgLuma, int frame) {
             if (entry.Mask != null && entry.Mask.enabled && !entry.Mask.showMaskGraphic) {
-                if (entry.HasTint) {
-                    cr.SetColor(Color.white);
-                    entry.HasTint = false;
-                }
+                ClearTint(entry);
                 return;
             }
 
-            Color effectiveColor = entry.SubText != null ? entry.SubText.color : g.color;
-            float inheritedAlpha = Clamp01(cr.GetInheritedAlpha());
-            float combinedAlpha = Clamp01(effectiveColor.a) * inheritedAlpha;
-            if (combinedAlpha <= 0.001f || combinedAlpha >= 0.999f) {
-                if (entry.HasTint) {
-                    cr.SetColor(Color.white);
-                    entry.HasTint = false;
-                }
+            float combinedAlpha = CombinedAlpha(entry);
+            if (!NeedsBlendTint(combinedAlpha)) {
+                ClearTint(entry);
                 return;
             }
 
+            CanvasRenderer cr = entry.Cr!;
+            Color effectiveColor = entry.ReadColor();
             Color effectiveFg = new(effectiveColor.r, effectiveColor.g, effectiveColor.b, combinedAlpha);
-            float bgLuma = FindBackgroundLuminance(entry, g, canvasRoot, fallbackBgLuma, effectiveFg, frame);
+            float bgLuma = FindBackgroundLuminance(entry, fallbackBgLuma, effectiveFg, frame);
             if (entry.HasTint
                 && ColorsExact(entry.LastFg, effectiveFg)
                 && Math.Abs(entry.LastBgLuma - bgLuma) < 0.005f
@@ -413,31 +559,32 @@ public static class O5ColorSpace {
             entry.LastTint = tint;
         }
 
-        private static void RefreshAncestorChain(GraphicEntry entry, Graphic g, Transform canvasRoot, int frame) {
-            entry.BgChainFrame = frame;
+        // Walks to the scene root rather than the tracked canvas: a nested canvas with a transparent root is
+        // drawn over its parent canvas, whose backgrounds then decide the luminance.
+        private static void RefreshAncestorChain(GraphicEntry entry, int frame) {
+            // A build after (re)registration is back-dated by the entry's own offset, so graphics shown
+            // together do not all rebuild in the same later frame.
+            entry.BgChainFrame = entry.ChainStale ? frame - entry.ChainStagger : frame;
+            entry.ChainStale = false;
             if (entry.Ancestors == null) {
                 entry.Ancestors = new List<AncestorNode>(4);
             } else {
                 entry.Ancestors.Clear();
             }
 
-            Transform? p = g.transform.parent;
+            Transform? p = entry.Graphic.transform.parent;
             while (p != null) {
                 Graphic? bg = p.GetComponent<Graphic>();
                 if (bg != null && !IsSkippedBackgroundGraphic(bg)) {
                     entry.Ancestors.Add(new AncestorNode(bg, bg.canvasRenderer, p.GetComponent<Mask>()));
                 }
-
-                if (p == canvasRoot) {
-                    break;
-                }
                 p = p.parent;
             }
         }
 
-        private static float FindBackgroundLuminance(GraphicEntry entry, Graphic g, Transform canvasRoot, float fallbackBgLuma, Color fg, int frame) {
-            if (entry.Ancestors == null || frame - entry.BgChainFrame >= 60) {
-                RefreshAncestorChain(entry, g, canvasRoot, frame);
+        private static float FindBackgroundLuminance(GraphicEntry entry, float fallbackBgLuma, Color fg, int frame) {
+            if (entry.ChainStale || frame - entry.BgChainFrame >= ChainRefreshFrames) {
+                RefreshAncestorChain(entry, frame);
             }
 
             AncestorLayers.Clear();

@@ -24,6 +24,9 @@ public static class O5Effects {
     /// <param name="hoverColor">Optional dynamic hover color provider; null uses theme hover outline.</param>
     public static Image HoverOutline(O5Context ctx, GameObject obj, EventTrigger trigger, Func<Color>? hoverColor) {
         ITweenHandle? hoverTween = null;
+        // Without a graphic of its own the control relies on the outline to receive the pointer.
+        Graphic? own = obj.GetComponent<Graphic>();
+        bool ownTarget = own != null && own.raycastTarget;
 
         var hover = new GameObject("Hover");
         hover.transform.SetParent(obj.transform, false);
@@ -39,6 +42,8 @@ public static class O5Effects {
         var hoverImage = hover.AddComponent<Image>();
         hoverImage.sprite = ctx.Sprites.RoundedOutline;
         hoverImage.type = Image.Type.Sliced;
+        hoverImage.raycastTarget = !ownTarget;
+        ctx.Shapes.Track(hoverImage);
 
         hoverImage.color = ctx.Theme.ControlOutlineIdle;
 

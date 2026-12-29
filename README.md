@@ -90,7 +90,7 @@ Pretty Unity uGUI + input toolkit for mods, extracted from Overlayer v5!
       onHeld: _ => Reset());
   ```
 > [!NOTE]
-> O5Kit targets `netstandard2.0` (Mono, Unity 2020.3+) and `net6.0` (IL2CPP). `*_IL2CPP` configurations define `IL2CPP` and alias `TMPro` to `Il2CppTMPro`. In `UserLibs/` on IL2CPP, MelonLoader does not scan `[RegisterTypeInIl2Cpp]`; `new O5Context(...)` registers all 7 `O5Kit.Behaviour` types automatically (see [`llms.txt`](llms.txt#il2cpp-startup-registration)).
+> O5Kit targets `netstandard2.0` (Mono, Unity 2020.3+) and `net6.0` (IL2CPP). `*_IL2CPP` configurations define `IL2CPP` and alias `TMPro` to `Il2CppTMPro`. In `UserLibs/` on IL2CPP, MelonLoader does not scan `[RegisterTypeInIl2Cpp]`; `new O5Context(...)` registers all 8 `O5Kit.Behaviour` types automatically (see [`llms.txt`](llms.txt#il2cpp-startup-registration)).
 >
 > Mono reference assemblies must target netstandard 2.0. Unity 2021.2+ `Managed/` folders (including O5Dev's Unity 6 build) reference netstandard 2.1 and fail with `CS1705`; O5Kit picks `$(GamePath)/CompatManaged` (created by `o5dev mod mono`) automatically when present, or set `ManagedRefPath` to a netstandard 2.0 reference folder.
 

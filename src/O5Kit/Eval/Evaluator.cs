@@ -43,22 +43,51 @@ public static class Evaluator<T> where T : struct, IComparable<T>, IConvertible 
     /// <param name="min">Optional lower clamp.</param>
     /// <param name="max">Optional upper clamp.</param>
     public static (T result, EvalState state) Evaluate(string exprStr, T currentVal, T? min = null, T? max = null) {
-        if (string.IsNullOrWhiteSpace(exprStr)) {
-            return (currentVal, EvalState.Error);
+        TryEvaluate(exprStr, currentVal, out T result, out EvalState state, min, max);
+        return (result, state);
+    }
+
+    /// <summary>Evaluates an expression without raising exceptions, so partial input is safe to pass on every keystroke.</summary>
+    /// <param name="exprStr">Number or expression, e.g. <c>"1+2*3"</c>.</param>
+    /// <param name="currentVal">Fallback and same-check baseline.</param>
+    /// <param name="result">Clamped value, or <paramref name="currentVal"/> on failure.</param>
+    /// <param name="state">Parse state. <see cref="EvalState.Error"/> on failure.</param>
+    /// <param name="min">Optional lower clamp.</param>
+    /// <param name="max">Optional upper clamp.</param>
+    /// <returns>False when the expression is invalid or does not fit <typeparamref name="T"/>.</returns>
+    public static bool TryEvaluate(string? exprStr, T currentVal, out T result, out EvalState state, T? min = null, T? max = null) {
+        if (!TryParse(exprStr, out T parsed)) {
+            result = currentVal;
+            state = EvalState.Error;
+            return false;
         }
 
-        if (double.TryParse(exprStr, EvaluatorConstants.NumStyle, EvaluatorConstants.Culture, out double parsedDirect)) {
-            T directResult = (T)Convert.ChangeType(parsedDirect, typeof(T), EvaluatorConstants.Culture);
-            return ValidateAndReturn(directResult, currentVal, min, max);
+        (result, state) = ValidateAndReturn(parsed, currentVal, min, max);
+        return true;
+    }
+
+    /// <summary>Parses a number or expression without clamping and without raising exceptions.</summary>
+    /// <param name="exprStr">Number or expression, e.g. <c>"1+2*3"</c>.</param>
+    /// <param name="value">Parsed value, or default on failure.</param>
+    /// <returns>False when the expression is invalid or does not fit <typeparamref name="T"/>.</returns>
+    public static bool TryParse(string? exprStr, out T value) {
+        value = default;
+        return !string.IsNullOrWhiteSpace(exprStr)
+            && TryCompute(exprStr!, out double number)
+            && TryConvert(number, out value);
+    }
+
+    private static bool TryCompute(string expr, out double value) {
+        if (double.TryParse(expr, EvaluatorConstants.NumStyle, EvaluatorConstants.Culture, out value)) {
+            return true;
         }
 
         if (O5Expr.IsSupported) {
-            long handle = O5Expr.Compile(exprStr);
+            long handle = O5Expr.Compile(expr);
             if (handle != 0) {
                 try {
-                    if (O5Expr.TryEval(handle, out double nativeVal) && !double.IsNaN(nativeVal) && !double.IsInfinity(nativeVal)) {
-                        T result = (T)Convert.ChangeType(nativeVal, typeof(T), EvaluatorConstants.Culture);
-                        return ValidateAndReturn(result, currentVal, min, max);
+                    if (O5Expr.TryEval(handle, out value) && !double.IsNaN(value) && !double.IsInfinity(value)) {
+                        return true;
                     }
                 } finally {
                     O5Expr.Free(handle);
@@ -66,83 +95,44 @@ public static class Evaluator<T> where T : struct, IComparable<T>, IConvertible 
             }
         }
 
-        if (TryEvalFallback(exprStr, out double fallbackVal)) {
-            T result = (T)Convert.ChangeType(fallbackVal, typeof(T), EvaluatorConstants.Culture);
-            return ValidateAndReturn(result, currentVal, min, max);
-        }
-
-        return (currentVal, EvalState.Error);
+        return FallbackParser.TryEval(expr, out value);
     }
 
-    private static bool TryEvalFallback(string s, out double result) {
-        result = 0;
-        int pos = 0;
-        try {
-            double ParseExpr() {
-                double val = ParseTerm();
-                while (true) {
-                    SkipWs();
-                    if (pos >= s.Length) {
-                        break;
-                    }
-                    char c = s[pos];
-                    if (c == '+') { pos++; val += ParseTerm(); }
-                    else if (c == '-') { pos++; val -= ParseTerm(); }
-                    else break;
-                }
-                return val;
-            }
-            double ParseTerm() {
-                double val = ParseFactor();
-                while (true) {
-                    SkipWs();
-                    if (pos >= s.Length) {
-                        break;
-                    }
-                    char c = s[pos];
-                    if (c == '*') { pos++; val *= ParseFactor(); }
-                    else if (c == '/') { pos++; val /= ParseFactor(); }
-                    else if (c == '%') { pos++; val %= ParseFactor(); }
-                    else break;
-                }
-                return val;
-            }
-            double ParseFactor() {
-                SkipWs();
-                if (pos >= s.Length) throw new InvalidOperationException();
-                if (s[pos] == '+') { pos++; return ParseFactor(); }
-                if (s[pos] == '-') { pos++; return -ParseFactor(); }
-                if (s[pos] == '(') {
-                    pos++;
-                    double val = ParseExpr();
-                    SkipWs();
-                    if (pos >= s.Length || s[pos] != ')') {
-                        throw new InvalidOperationException();
-                    }
-                    pos++;
-                    return val;
-                }
-                int start = pos;
-                if (char.IsLetter(s[pos])) {
-                    while (pos < s.Length && char.IsLetterOrDigit(s[pos])) pos++;
-                    string id = s.Substring(start, pos - start);
-                    if (id.Equals("PI", StringComparison.OrdinalIgnoreCase)) return Math.PI;
-                    if (id.Equals("E", StringComparison.OrdinalIgnoreCase)) return Math.E;
-                    throw new InvalidOperationException();
-                }
-                while (pos < s.Length && (char.IsDigit(s[pos]) || s[pos] == '.')) pos++;
-                if (double.TryParse(s.Substring(start, pos - start), NumberStyles.Float, CultureInfo.InvariantCulture, out double num))
-                    return num;
-                throw new InvalidOperationException();
-            }
-            void SkipWs() { while (pos < s.Length && char.IsWhiteSpace(s[pos])) pos++; }
-            s = s.Trim();
-            result = ParseExpr();
-            SkipWs();
-            return pos == s.Length && !double.IsNaN(result) && !double.IsInfinity(result);
-        } catch {
+    private static bool TryConvert(double number, out T value) {
+        value = default;
+        if (!Fits(number, value.GetTypeCode())) {
             return false;
         }
+
+        try {
+            value = (T)Convert.ChangeType(number, typeof(T), EvaluatorConstants.Culture);
+            return true;
+        } catch {
+            // Types Convert cannot produce from a double at all.
+            return false;
+        }
+    }
+
+    // Range check ahead of Convert.ChangeType, which throws on overflow. Integers round to even first.
+    private static bool Fits(double v, TypeCode code) {
+        switch (code) {
+            case TypeCode.SByte: return InRange(v, sbyte.MinValue, sbyte.MaxValue);
+            case TypeCode.Byte: return InRange(v, byte.MinValue, byte.MaxValue);
+            case TypeCode.Int16: return InRange(v, short.MinValue, short.MaxValue);
+            case TypeCode.UInt16: return InRange(v, ushort.MinValue, ushort.MaxValue);
+            case TypeCode.Int32: return InRange(v, int.MinValue, int.MaxValue);
+            case TypeCode.UInt32: return InRange(v, uint.MinValue, uint.MaxValue);
+            // The 64-bit and decimal limits are not representable as double: exclude the rounded-up bound.
+            case TypeCode.Int64: return v >= long.MinValue && v < 9223372036854775808d;
+            case TypeCode.UInt64: return v >= -0.5d && v < 18446744073709551616d;
+            case TypeCode.Decimal: return Math.Abs(v) < 7.9228162514264e28d;
+            default: return true;
+        }
+    }
+
+    private static bool InRange(double v, double min, double max) {
+        double rounded = Math.Round(v);
+        return rounded >= min && rounded <= max;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -160,5 +150,147 @@ public static class Evaluator<T> where T : struct, IComparable<T>, IConvertible 
         }
 
         return (result, EvalState.Ok);
+    }
+}
+
+/// <summary>Managed parser for <c>+ - * / %</c>, parentheses, unary signs, numbers, <c>PI</c> and <c>E</c>. Reports errors by return value.</summary>
+internal struct FallbackParser {
+    // Unbalanced input such as a long run of '(' must fail instead of overflowing the stack.
+    private const int MaxDepth = 256;
+
+    private readonly string _s;
+    private int _pos;
+    private int _depth;
+
+    private FallbackParser(string s) {
+        _s = s;
+        _pos = 0;
+        _depth = 0;
+    }
+
+    public static bool TryEval(string expr, out double result) {
+        var parser = new FallbackParser(expr);
+        return parser.Expr(out result)
+            && parser.AtEnd()
+            && !double.IsNaN(result)
+            && !double.IsInfinity(result);
+    }
+
+    private bool Expr(out double value) {
+        if (!Term(out value)) {
+            return false;
+        }
+
+        while (!AtEnd()) {
+            char op = _s[_pos];
+            if (op != '+' && op != '-') {
+                break;
+            }
+
+            _pos++;
+            if (!Term(out double right)) {
+                return false;
+            }
+
+            value = op == '+' ? value + right : value - right;
+        }
+
+        return true;
+    }
+
+    private bool Term(out double value) {
+        if (!Factor(out value)) {
+            return false;
+        }
+
+        while (!AtEnd()) {
+            char op = _s[_pos];
+            if (op != '*' && op != '/' && op != '%') {
+                break;
+            }
+
+            _pos++;
+            if (!Factor(out double right)) {
+                return false;
+            }
+
+            value = op == '*' ? value * right : op == '/' ? value / right : value % right;
+        }
+
+        return true;
+    }
+
+    private bool Factor(out double value) {
+        value = 0d;
+        if (AtEnd() || _depth >= MaxDepth) {
+            return false;
+        }
+
+        _depth++;
+        bool ok = FactorCore(out value);
+        _depth--;
+        return ok;
+    }
+
+    private bool FactorCore(out double value) {
+        value = 0d;
+        char c = _s[_pos];
+        if (c == '+') {
+            _pos++;
+            return Factor(out value);
+        }
+
+        if (c == '-') {
+            _pos++;
+            bool ok = Factor(out value);
+            value = -value;
+            return ok;
+        }
+
+        if (c == '(') {
+            _pos++;
+            if (!Expr(out value) || AtEnd() || _s[_pos] != ')') {
+                return false;
+            }
+
+            _pos++;
+            return true;
+        }
+
+        int start = _pos;
+        if (char.IsLetter(c)) {
+            while (_pos < _s.Length && char.IsLetterOrDigit(_s[_pos])) {
+                _pos++;
+            }
+
+            int length = _pos - start;
+            if (length == 2 && string.Compare(_s, start, "PI", 0, 2, StringComparison.OrdinalIgnoreCase) == 0) {
+                value = Math.PI;
+                return true;
+            }
+
+            if (length == 1 && (c == 'E' || c == 'e')) {
+                value = Math.E;
+                return true;
+            }
+
+            return false;
+        }
+
+        while (_pos < _s.Length && (char.IsDigit(_s[_pos]) || _s[_pos] == '.')) {
+            _pos++;
+        }
+
+        return _pos > start
+            && double.TryParse(_s.Substring(start, _pos - start), NumberStyles.Float, EvaluatorConstants.Culture, out value);
+    }
+
+    // Skips whitespace first, so callers can read _s[_pos] when this returns false.
+    private bool AtEnd() {
+        while (_pos < _s.Length && char.IsWhiteSpace(_s[_pos])) {
+            _pos++;
+        }
+
+        return _pos >= _s.Length;
     }
 }

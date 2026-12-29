@@ -28,6 +28,10 @@ static class Program {
         PaletteTests.Run();
         ColorSpaceTests.Run();
         ConfigTests.Run();
+        TickListTests.Run();
+        TweenTests.Run();
+        InputTests.Run();
+        MotionTests.Run();
         return T.Report();
     }
 

@@ -2,6 +2,19 @@
 
 The assembly name follows `major.minor` (`O5Kit.1.0`, `O5Kit.1.1`, ...), so each minor release loads side by side with older ones and existing binaries keep working. A minor release may still break source compatibility: read the migration notes below before recompiling a mod against a newer minor.
 
+## Unreleased
+
+### Performance & behaviour changes
+
+- `O5Dropdown<T>` and `O5MultiDropdown<T>` build option rows lazily on first expand (`ListRect.childCount` is `0` until first opened, and `OnListRebuilt` fires once rows exist).
+- `O5ColorPicker` builds its popup, sliders, and color-wheel texture lazily on first expand, renders at 64×64 while dragging (full 256×256 on release), and shares a context scratch buffer.
+- `O5Window` and color picker popups render on nested `Canvas` instances tracked by `O5ColorSpace` to isolate canvas rebatching.
+- Built-in `O5Object` controls stop ticking while inactive in the hierarchy after one trailing tick (override `TicksWhileInactive` to opt out).
+- `O5ColorSpace.SyncAll` staggers ancestor checks, skips alpha-0 canvases, tracks identity to prune dead entries, and slices steady-state opaque checks.
+- `O5Input` caches legacy-input availability, binds Input System reads via delegates, and caches per-frame pointer reads; `O5Shortcut` reuses a scratch list.
+- `GTweensContext` isolates throwing tween setters without freezing subsequent tweens, and `O5FactoryCard` avoids ancestor-chain `ForceRebuildLayoutImmediate` storms during fold tweens.
+- `O5Context.RegisterIl2CppTypes()` now registers 8 behaviours (adding `OventHoverPump`).
+
 ## 1.1.0
 
 ### Breaking changes (source)

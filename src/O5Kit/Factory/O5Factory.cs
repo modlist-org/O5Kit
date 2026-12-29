@@ -33,13 +33,32 @@ public static partial class O5Factory {
 
         var img = obj.AddComponent<Image>();
         img.color = theme.ObjectBG;
-        img.sprite = ctx.Sprites.RoundedControl;
-        img.type = Image.Type.Sliced;
+        SetSliced(ctx, img, ctx.Sprites.RoundedControl);
 
         return rect;
     }
 
-    /// <summary>Themed body text with left padding.</summary>
+    /// <summary>Shows a 9-slice sprite and keeps it matched to the UI scale.</summary>
+    internal static void SetSliced(O5Context ctx, Image image, Sprite sprite) {
+        image.sprite = sprite;
+        image.type = Image.Type.Sliced;
+        ctx.Shapes.Track(image);
+    }
+
+    /// <summary>Rebuilds the layout group chain containing <paramref name="rect"/> once, from its topmost group.</summary>
+    internal static void RebuildLayoutRoot(RectTransform rect) {
+        RectTransform root = rect;
+        for (Transform? t = rect.parent; t != null; t = t.parent) {
+            var group = t.GetComponent<LayoutGroup>();
+            if (group == null || !group.isActiveAndEnabled || t.AsRectTransform() is not { } parent) {
+                break;
+            }
+            root = parent;
+        }
+        LayoutRebuilder.ForceRebuildLayoutImmediate(root);
+    }
+
+    /// <summary>Themed body text with left padding. A raycast target, so a row without a background still receives the pointer.</summary>
     /// <param name="ctx">Owning kit context.</param>
     /// <param name="parent">Parent transform.</param>
     /// <param name="fontSize">Font size.</param>
@@ -93,6 +112,7 @@ public static partial class O5Factory {
 
         var tmp = ControlText(ctx, rect, theme.FontSizeBody);
         tmp.text = options.Text ?? string.Empty;
+        tmp.raycastTarget = false;
         tmp.alignment = TMPro.TextAlignmentOptions.Center;
         tmp.rectTransform.offsetMin = Vector2.zero;
         tmp.rectTransform.offsetMax = Vector2.zero;

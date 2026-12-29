@@ -108,10 +108,25 @@ public class UIScrollController
     private float _lastDragY;
     private ITweenHandle? _scrollTween;
 
+    /// <summary>Following <see cref="_targetY"/> by damping: used where the target moves every frame.</summary>
+    private bool _damping;
+    // Divided by scrollDuration. Matches restarting the default glide every frame at 60 fps.
+    private const float DampingRate = 6f;
+    private const float DampingSnap = 0.05f;
+
+    private RectTransform? _rect;
+    // State the last full update left behind. While it holds and there is no input, Update has nothing to do.
+    private float _settledContentHeight = -1f;
+    private float _settledViewportHeight;
+    private float _settledY;
+
+    private bool Gliding => _damping || _scrollTween?.IsAlive == true;
+
     private bool UseScrollEasing => Ctx != null && Ctx.Config.ScrollEasing && Ctx.Config.AnimationSpeed > 0f;
     private bool AnimationsEnabled => Ctx == null || Ctx.Config.AnimationSpeed > 0f;
 
     private void Awake() {
+        _rect = GetComponent<RectTransform>();
         if (content != null) {
             _targetY = content.anchoredPosition.y;
         }
@@ -122,10 +137,59 @@ public class UIScrollController
             return;
         }
 
+        float wheel = O5Input.MouseScrollDelta.y;
+        bool hasWheel = Math.Abs(wheel) > 0.0001f;
+        bool rightDown = O5Input.GetMouseButtonDown(1);
+        bool leftDown = leftClickRightPaddingDrag && O5Input.GetMouseButtonDown(0);
+        if (!hasWheel && !rightDown && !leftDown && !_rightDragging && _flingVelocity == 0f && !Gliding && IsSettled()) {
+            return;
+        }
+
         ClampScrollPosition();
-        HandleWheel();
-        HandleRightDrag();
+        if (hasWheel) {
+            HandleWheel(wheel);
+        }
+        if (rightDown || leftDown || _rightDragging) {
+            HandleRightDrag(rightDown, leftDown);
+        }
         HandleFling();
+        HandleDamping();
+
+        _settledContentHeight = content.rect.height;
+        _settledViewportHeight = viewport.rect.height;
+        _settledY = content.anchoredPosition.y;
+    }
+
+    private bool IsSettled()
+        => content!.rect.height == _settledContentHeight
+        && viewport!.rect.height == _settledViewportHeight
+        && content.anchoredPosition.y == _settledY;
+
+    /// <summary>Frame-rate independent exponential approach. Covers <c>1 - e^-(rate * dt)</c> of the distance.</summary>
+    internal static float Damp(float current, float target, float rate, float dt)
+        => target + (current - target) * (float)Math.Exp(-rate * dt);
+
+    private void StartDamping() {
+        _scrollTween?.Kill();
+        _scrollTween = null;
+        _damping = true;
+    }
+
+    private void HandleDamping() {
+        if (!_damping || content == null) {
+            return;
+        }
+
+        float y = _targetY;
+        if (UseScrollEasing && scrollDuration > 0f) {
+            float rate = DampingRate / scrollDuration * Ctx!.Config.AnimationSpeed;
+            y = Damp(content.anchoredPosition.y, _targetY, rate, Time.unscaledDeltaTime);
+        }
+        if (Math.Abs(y - _targetY) < DampingSnap) {
+            y = _targetY;
+            _damping = false;
+        }
+        content.anchoredPosition = new Vector2(content.anchoredPosition.x, y);
     }
 
     /// <summary>Stops any coasting fling.</summary>
@@ -171,21 +235,20 @@ public class UIScrollController
 
         if (_targetY < 0f || _targetY > maxOffset) {
             _targetY = MathCompat.Clamp(_targetY, 0f, maxOffset);
-            if (_scrollTween?.IsAlive == true) {
+            if (Gliding) {
                 if (UseScrollEasing) {
                     // Retarget the in-flight glide instead of freezing mid-way:
                     // killing it here is what made the scroll feel dead near the bottom.
-                    _scrollTween?.Kill();
-                    _scrollTween = null;
-                    ApplyTween();
+                    // The range can shrink every frame (a card folding), so no new tween per change.
+                    StartDamping();
                 } else {
                     SnapToTarget();
                 }
             }
         }
 
-        // While a glide is in flight its setter owns the position, so leave it alone.
-        if (_scrollTween?.IsAlive == true) {
+        // While a glide is in flight it owns the position, so leave it alone.
+        if (Gliding) {
             return;
         }
 
@@ -205,14 +268,8 @@ public class UIScrollController
         }
     }
 
-    private void HandleWheel() {
+    private void HandleWheel(float wheel) {
         if (!IsPointerOverViewport()) {
-            return;
-        }
-
-        float wheel = O5Input.MouseScrollDelta.y;
-
-        if (Math.Abs(wheel) <= 0.0001f) {
             return;
         }
 
@@ -244,6 +301,7 @@ public class UIScrollController
             float v = Time.unscaledTime - _lastMoveTime > flingStillTime ? 0f : _dragVelocity;
             if (Math.Abs(v) >= flingMinVelocity) {
                 _flingVelocity = MathCompat.Clamp(v, -flingMaxVelocity, flingMaxVelocity);
+                _damping = false;
                 _scrollTween?.Kill();
                 _scrollTween = null;
                 _targetY = content.anchoredPosition.y;
@@ -261,7 +319,7 @@ public class UIScrollController
         _rightDragging = false;
         _rightDragMoved = false;
         if (shouldTween && UseScrollEasing) {
-            ApplyTween();
+            StartDamping();
         }
     }
 
@@ -273,14 +331,12 @@ public class UIScrollController
     /// and the Shift one (touch-style relative at scroll sensitivity). The live Shift state picks
     /// which one is shown, so toggling Shift mid-drag compares them or undoes a wrong pick; the
     /// state at mouse release is what stays.</summary>
-    private void HandleRightDrag() {
+    private void HandleRightDrag(bool rightDown, bool leftDown) {
         if (content == null || viewport == null) {
             return;
         }
 
-        bool rightDown = O5Input.GetMouseButtonDown(1);
-        bool leftPaddingDown = !rightDown && !_rightDragging && leftClickRightPaddingDrag
-            && O5Input.GetMouseButtonDown(0) && IsPointerOverRightPadding();
+        bool leftPaddingDown = !rightDown && !_rightDragging && leftDown && IsPointerOverRightPadding();
         if (rightDown || leftPaddingDown) {
             _rightDragging = rightDown ? (IsPointerOverViewport() || IsPointerOverRightPadding()) : true;
             _dragButton = rightDown ? 1 : 0;
@@ -388,13 +444,14 @@ public class UIScrollController
         }
 
         if (UseScrollEasing) {
-            ApplyTween();
+            StartDamping();
         } else {
             SnapToTarget();
         }
     }
 
     private void SnapToTarget() {
+        _damping = false;
         _scrollTween?.Kill();
         _scrollTween = null;
         if (content != null) {
@@ -420,6 +477,7 @@ public class UIScrollController
             return;
         }
 
+        _damping = false;
         _scrollTween?.Kill();
 
         var c = content;
@@ -427,7 +485,7 @@ public class UIScrollController
         O5Context ctx = Ctx ?? throw new InvalidOperationException(
             "O5Kit: UIScrollController.Ctx is not set. Assign your O5Context after AddComponent.");
         _scrollTween = ctx.Tween.TweenFloat(
-            () => c.anchoredPosition.y,
+            () => c ? c.anchoredPosition.y : target,
             x => {
                 if (c) {
                     c.anchoredPosition = new Vector2(c.anchoredPosition.x, x);
@@ -444,6 +502,8 @@ public class UIScrollController
     /// <param name="viewport">Visible window.</param>
     public void SetContent(RectTransform content, RectTransform viewport) {
         StopFling();
+        _damping = false;
+        _settledContentHeight = -1f;
         this.content = content;
         this.viewport = viewport;
 
@@ -479,6 +539,8 @@ public class UIScrollController
 
         float maxOffset = Math.Max(0f, content.rect.height - viewport.rect.height);
         _targetY = MathCompat.Clamp(offsetY, 0f, maxOffset);
+        _settledContentHeight = -1f;
+        _damping = false;
         _scrollTween?.Kill();
         _scrollTween = null;
 
@@ -497,9 +559,9 @@ public class UIScrollController
             return false;
         }
 
-        RectTransform area = GetComponent<RectTransform>();
-        return (area != null && RectTransformUtility.RectangleContainsScreenPoint(
-            area, O5Input.MousePosition, null))
+        _rect ??= GetComponent<RectTransform>();
+        return (_rect != null && RectTransformUtility.RectangleContainsScreenPoint(
+            _rect, O5Input.MousePosition, null))
             || RectTransformUtility.RectangleContainsScreenPoint(
                 viewport, O5Input.MousePosition, null);
     }
@@ -510,7 +572,7 @@ public class UIScrollController
     /// content's inner right edge (minus layout right padding) and this scroll view's right edge,
     /// vertically within the viewport. Empty when there is no right padding.</summary>
     private bool IsPointerOverRightPadding() {
-        var root = transform.AsRectTransform();
+        var root = _rect ??= GetComponent<RectTransform>();
         if (content == null || viewport == null || root == null) {
             return false;
         }

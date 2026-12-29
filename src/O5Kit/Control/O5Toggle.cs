@@ -45,6 +45,10 @@ public class O5Toggle : O5Object {
     /// <summary>Circle layout rect.</summary>
     public RectTransform CircleRect { get; }
 
+    // The pop animates the scale: a font size change regenerates the glyph mesh every frame.
+    private const float CircleSize = 26f;
+    private const float PopScale = 30f / CircleSize;
+
     private ITweenHandle? _circleTween, _tintTween, _changeTween;
 
     /// <summary>Creates a toggle over factory-built visuals.</summary>
@@ -146,10 +150,11 @@ public class O5Toggle : O5Object {
         Color targetColor = Value ? theme.ObjectActive : theme.ObjectInactive;
         float changedTarget = DefaultValue.HasValue && DefaultValue.Value != Value ? 1f : 0f;
 
-        CircleRect.sizeDelta = new Vector2(26f, 26f);
+        CircleRect.sizeDelta = new Vector2(CircleSize, CircleSize);
+        CircleIcon.fontSize = CircleSize;
 
         if (noAnimate) {
-            CircleIcon.fontSize = 26f;
+            CircleIcon.rectTransform.localScale = Vector3.one;
             CircleIcon.color = targetColor;
 
             var c0 = ChangedImage.color;
@@ -159,22 +164,23 @@ public class O5Toggle : O5Object {
             return;
         }
 
-        CircleIcon.fontSize = 30f;
         var icon = CircleIcon;
+        icon.rectTransform.localScale = new Vector3(PopScale, PopScale, 1f);
         _circleTween = Ctx.Tween.TweenFloat(
             () => 0f,
             t => {
                 if (icon) {
-                    icon.fontSize = Mathf.LerpUnclamped(30f, 26f, t);
+                    float s = Mathf.LerpUnclamped(PopScale, 1f, t);
+                    icon.rectTransform.localScale = new Vector3(s, s, 1f);
                 }
             },
             1f, 0.3f, ease: O5Ease.OutQuad);
 
-        _tintTween = Ctx.Tween.TweenColor(() => icon.color, v => { if (icon) icon.color = v; }, targetColor, 0.15f, ease: O5Ease.OutQuad);
+        _tintTween = Ctx.Tween.TweenColor(() => icon ? icon.color : targetColor, v => { if (icon) icon.color = v; }, targetColor, 0.15f, ease: O5Ease.OutQuad);
 
         var changed = ChangedImage;
         _changeTween = Ctx.Tween.TweenFloat(
-            () => changed.color.a,
+            () => changed ? changed.color.a : changedTarget,
             v => {
                 if (changed) {
                     var c = changed.color;

@@ -56,8 +56,8 @@ public static partial class O5Factory {
         previewRect.offsetMin = new Vector2(9f, 8f);
         previewRect.offsetMax = new Vector2(-5f, -8f);
         Image preview = previewObject.AddComponent<Image>();
-        preview.sprite = ctx.Sprites.RoundedControl;
-        preview.type = Image.Type.Sliced;
+        SetSliced(ctx, preview, ctx.Sprites.RoundedControl);
+        preview.raycastTarget = false;
         TMPro.TextMeshProUGUI previewLabel = ControlText(ctx, previewRect, 16f);
         previewLabel.name = "ColorLabel";
         previewLabel.text = options.Label ?? string.Empty;
@@ -107,17 +107,56 @@ public static partial class O5Factory {
             hexHover.gameObject.SetActive(false);
         }
 
+        Image sharedOutline = O5Effects.HoverOutline(ctx, header.gameObject, header.gameObject.AddComponent<EventTrigger>());
+        picker = new O5ColorPicker(
+            ctx, id, root, canvasRect, canvasCamera, preview, previewLabel, hexInput, sharedOutline,
+            owner => BuildColorPickerPopup(ctx, owner, canvasRect, id, defaultValue),
+            options
+        );
+
+        GameObject toggleArea = new("ToggleArea");
+        toggleArea.transform.SetParent(header, false);
+        RectTransform toggleRect = toggleArea.AddComponent<RectTransform>();
+        toggleRect.anchorMin = Vector2.zero;
+        toggleRect.anchorMax = new Vector2(0.6f, 1f);
+        toggleRect.offsetMin = Vector2.zero;
+        toggleRect.offsetMax = Vector2.zero;
+        Image toggleTarget = toggleArea.AddComponent<Image>();
+        toggleTarget.color = Color.clear;
+        var toggleOvent = toggleArea.AddComponent<OventHandler>();
+        toggleOvent.OnClick += button => {
+            switch (button) {
+                case InputButton.Left:
+                    picker.ToggleExpanded();
+                    break;
+
+                case InputButton.Middle:
+                    if (ctx.Config.MiddleClickToDefault) {
+                        picker.Reset();
+                    }
+
+                    break;
+            }
+        };
+
+        return picker;
+    }
+
+    private static O5ColorPicker.PopupParts BuildColorPickerPopup(
+        O5Context ctx,
+        O5ColorPicker picker,
+        RectTransform canvasRect,
+        string id,
+        Color defaultValue
+    ) {
+        Color value = picker.Value;
         GameObject bodyObject = new("Body");
-        bodyObject.transform.SetParent(root, false);
+        bodyObject.transform.SetParent(canvasRect, false);
+        // Shown by SetExpanded once it sits inside the popup.
+        bodyObject.SetActive(false);
         RectTransform body = bodyObject.AddComponent<RectTransform>();
-        body.anchorMin = new Vector2(0f, 1f);
-        body.anchorMax = new Vector2(1f, 1f);
-        body.pivot = new Vector2(0.5f, 1f);
-        body.offsetMin = new Vector2(12f, -566f);
-        body.offsetMax = new Vector2(-262f, -(headerH + 12f));
         Image bodyBackground = bodyObject.AddComponent<Image>();
-        bodyBackground.sprite = ctx.Sprites.RoundedControl;
-        bodyBackground.type = Image.Type.Sliced;
+        SetSliced(ctx, bodyBackground, ctx.Sprites.RoundedControl);
         bodyBackground.color = ctx.Theme.PanelBG;
         CanvasGroup bodyCanvas = bodyObject.AddComponent<CanvasGroup>();
 
@@ -149,9 +188,9 @@ public static partial class O5Factory {
         modeLayout.childControlHeight = true;
         modeLayout.childForceExpandWidth = true;
         modeLayout.childForceExpandHeight = true;
-        var (rgbModeBackground, rgbModeLabel) = CreateModeButton(ctx, modeRow, "RGB", () => picker?.SetMode(O5ColorMode.Rgb));
-        var (hsvModeBackground, hsvModeLabel) = CreateModeButton(ctx, modeRow, "HSV", () => picker?.SetMode(O5ColorMode.Hsv));
-        var (oklchModeBackground, oklchModeLabel) = CreateModeButton(ctx, modeRow, "OKLCH", () => picker?.SetMode(O5ColorMode.Oklch));
+        var (rgbModeBackground, rgbModeLabel) = CreateModeButton(ctx, modeRow, "RGB", () => picker.SetMode(O5ColorMode.Rgb));
+        var (hsvModeBackground, hsvModeLabel) = CreateModeButton(ctx, modeRow, "HSV", () => picker.SetMode(O5ColorMode.Hsv));
+        var (oklchModeBackground, oklchModeLabel) = CreateModeButton(ctx, modeRow, "OKLCH", () => picker.SetMode(O5ColorMode.Oklch));
 
         O5Slider[] sliders = new O5Slider[4];
         string[] names = ["R", "G", "B", "A"];
@@ -172,8 +211,11 @@ public static partial class O5Factory {
                     Max = 1d,
                     Value = (double)ChannelOf(value, i),
                     Format = "F2",
-                    OnChanged = next => picker?.SetChannel(channel, next),
-                    OnComplete = _ => options.OnComplete?.Invoke(picker!.Value),
+                    OnChanged = next => picker.SetChannel(channel, next),
+                    OnComplete = _ => {
+                        picker.EndLive();
+                        picker.OnComplete?.Invoke(picker.Value);
+                    },
                     Label = names[i],
                 }
             );
@@ -181,15 +223,6 @@ public static partial class O5Factory {
             sliders[i].AccentColor = colors[i];
             sliders[i].Label.fontSize = 18f;
         }
-
-        Image sharedOutline = O5Effects.HoverOutline(ctx, header.gameObject, header.gameObject.AddComponent<EventTrigger>());
-        picker = new O5ColorPicker(
-            ctx, id, root, canvasRect, canvasCamera, bodyObject, bodyCanvas, preview, previewLabel,
-            wheel, hueHandle, colorHandle, hexInput, sharedOutline, sliders,
-            rgbModeBackground, rgbModeLabel, hsvModeBackground, hsvModeLabel,
-            oklchModeBackground, oklchModeLabel,
-            options
-        );
 
         EventTrigger wheelTrigger = wheelObject.AddComponent<EventTrigger>();
         UnityUtils.AddEvents(wheelTrigger,
@@ -200,32 +233,20 @@ public static partial class O5Factory {
             (EventTriggerType.Cancel, picker.EndPointer)
         );
 
-        GameObject toggleArea = new("ToggleArea");
-        toggleArea.transform.SetParent(header, false);
-        RectTransform toggleRect = toggleArea.AddComponent<RectTransform>();
-        toggleRect.anchorMin = Vector2.zero;
-        toggleRect.anchorMax = new Vector2(0.6f, 1f);
-        toggleRect.offsetMin = Vector2.zero;
-        toggleRect.offsetMax = Vector2.zero;
-        Image toggleTarget = toggleArea.AddComponent<Image>();
-        toggleTarget.color = Color.clear;
-        var toggleOvent = toggleArea.AddComponent<OventHandler>();
-        toggleOvent.OnClick += button => {
-            switch (button) {
-                case InputButton.Left:
-                    picker.ToggleExpanded();
-                    break;
-
-                case InputButton.Middle:
-                    if (ctx.Config.MiddleClickToDefault) {
-                        picker.Reset();
-                    }
-
-                    break;
-            }
+        return new O5ColorPicker.PopupParts {
+            Body = bodyObject,
+            BodyCanvas = bodyCanvas,
+            Wheel = wheel,
+            HueHandle = hueHandle,
+            ColorHandle = colorHandle,
+            Sliders = sliders,
+            RgbBackground = rgbModeBackground,
+            RgbLabel = rgbModeLabel,
+            HsvBackground = hsvModeBackground,
+            HsvLabel = hsvModeLabel,
+            OklchBackground = oklchModeBackground,
+            OklchLabel = oklchModeLabel,
         };
-
-        return picker;
     }
 
     /// <summary>Builds a color picker with inline configuration.</summary>
@@ -255,8 +276,7 @@ public static partial class O5Factory {
         buttonObject.transform.SetParent(parent, false);
         RectTransform rect = buttonObject.AddComponent<RectTransform>();
         Image background = buttonObject.AddComponent<Image>();
-        background.sprite = ctx.Sprites.RoundedControl;
-        background.type = Image.Type.Sliced;
+        SetSliced(ctx, background, ctx.Sprites.RoundedControl);
         TMPro.TextMeshProUGUI label = ControlText(ctx, rect, 15f);
         label.text = text;
         label.alignment = TMPro.TextAlignmentOptions.Center;
@@ -282,8 +302,7 @@ public static partial class O5Factory {
         rect.pivot = new Vector2(0.5f, 0.5f);
         rect.sizeDelta = size;
         Image image = handleObject.AddComponent<Image>();
-        image.sprite = ctx.Sprites.RoundedOutline;
-        image.type = Image.Type.Sliced;
+        SetSliced(ctx, image, ctx.Sprites.RoundedOutline);
         image.color = Color.white;
         image.raycastTarget = false;
         return rect;

@@ -32,7 +32,7 @@ Copy `Directory.Build.example.props` to `Directory.Build.props`. Against sibling
 - IL2CPP: `Il2CppPath=../O5Dev/Builds/IL2CPP`, `Il2CppData=../O5Dev/Builds/IL2CPP/MelonLoader/Il2CppAssemblies`
 
 ### IL2CPP Startup Registration
-MelonLoader does not auto-scan `UserLibs/` for `[RegisterTypeInIl2Cpp]`. `O5Context.RegisterIl2CppTypes()` registers all 7 O5Kit behaviours (`EmptyGraphic`, `DragHandler`, `NonRaycastButton`, `OventHandler`, `ResizeHandle`, `ResizeFrameFollower`, `UIScrollController`) idempotently and is called **automatically** by `new O5Context(...)` (safe no-op on Mono). Only call `O5Context.RegisterIl2CppTypes()` explicitly if you add an O5Kit behaviour before constructing an `O5Context`.
+MelonLoader does not auto-scan `UserLibs/` for `[RegisterTypeInIl2Cpp]`. `O5Context.RegisterIl2CppTypes()` registers all 8 O5Kit behaviours (`EmptyGraphic`, `DragHandler`, `NonRaycastButton`, `OventHandler`, `OventHoverPump`, `ResizeHandle`, `ResizeFrameFollower`, `UIScrollController`) idempotently and is called **automatically** by `new O5Context(...)` (safe no-op on Mono). Only call `O5Context.RegisterIl2CppTypes()` explicitly if you add an O5Kit behaviour before constructing an `O5Context`.
 
 Also pass `--no-nographics` (normal GUI mode) or desktop player; TMPro shaders + TMP Essential Resources must exist in the host game (present in `O5Dev` and standard Unity games).
 

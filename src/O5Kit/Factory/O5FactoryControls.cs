@@ -47,6 +47,7 @@ public static partial class O5Factory {
 
         Image img = obj.AddComponent<Image>();
         img.sprite = ctx.Sprites.Circle;
+        img.raycastTarget = false;
         img.color = O5Palette.Transparent(ctx.Theme.ObjectActive);
 
         return obj;
@@ -69,6 +70,7 @@ public static partial class O5Factory {
 
         TMPro.TextMeshProUGUI tmp = ControlText(ctx, rect, ctx.Theme.FontSizeBody);
         tmp.text = options.Text;
+        tmp.raycastTarget = false;
 
         GameObject change = AddSmallChangedCircle(ctx, rect);
         Image changeImg = change.GetComponent<Image>();

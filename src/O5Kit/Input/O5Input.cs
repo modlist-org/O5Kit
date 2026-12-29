@@ -15,6 +15,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using O5Kit.Input.OS;
 using O5Kit.Input.OS.Impl;
 using UnityEngine;
@@ -28,18 +29,107 @@ namespace O5Kit.Input;
 /// Input stack derived from UniverseLib (LGPL-2.1-or-later, see header above).
 /// </summary>
 public static class O5Input {
-    private static Type? t_Keyboard, t_Key, t_ButtonControl, t_Mouse, t_Pointer;
-    private static PropertyInfo? p_kbCurrent, p_kbIndexer, p_kbAnyKey, p_kbAllKeys;
-    private static PropertyInfo? p_btnIsPressed, p_btnWasPressed, p_btnWasReleased;
-    private static PropertyInfo? p_mouseCurrent, p_mousePosition, p_mouseScroll, p_mouseDelta;
-    private static PropertyInfo? p_leftBtn, p_rightBtn, p_middleBtn;
-    private static MethodInfo? m_ReadV2;
+    private const int Held = 0;
+    private const int Down = 1;
+    private const int Up = 2;
+    private const int StateCount = 3;
+    private const int CachedButtons = 3;
+
+    // Input System members, bound once. Null when the package or the member is missing.
+    private static Type? t_Key;
+    private static PropertyInfo? p_kbIndexer;
+    private static Func<object?>? _currentKeyboard, _currentMouse;
+    private static Func<object, object?>? _kbAnyKey, _kbAllKeys;
+    private static Func<object, object?>? _mousePositionControl, _mouseScrollControl, _mouseDeltaControl;
+    private static Func<object, Vector2>? _readVector2;
+    private static readonly Func<object, bool>?[] _buttonState = new Func<object, bool>?[StateCount];
+    private static readonly Func<object, object?>?[] _mouseButton = new Func<object, object?>?[CachedButtons];
+
     private static OsApi? _osAPI;
     private static bool _initialized;
 
     private static object? _lastKeyboardInstance;
     private static object[]? _cachedKeyControls;
-    private static readonly Dictionary<KeyCode, object[]?> _keyIndexerArgsCache = new();
+    private static readonly Dictionary<KeyCode, object?> _keyControls = new();
+
+    // Set once the Input System has reported a press for that state. Until then a "not pressed" answer
+    // may only mean the package is present but receives no events, so legacy input is still asked.
+    private static readonly bool[] _keyboardConfirmed = new bool[StateCount];
+    private static readonly bool[] _mouseConfirmed = new bool[StateCount];
+
+    private static LegacyApi _legacyBroken;
+
+    private static int _keyboardFrame = -1;
+    private static object? _frameKeyboard;
+    private static int _mouseFrame = -1;
+    private static object? _frameMouse;
+    private static int _positionFrame = -1;
+    private static Vector2 _position;
+    private static int _scrollFrame = -1;
+    private static Vector2 _scroll;
+    private static int _deltaFrame = -1;
+    private static Vector2 _delta;
+    private static readonly int[] _buttonFrame = CreateFrameStamps(CachedButtons * StateCount);
+    private static readonly bool[] _buttonValue = new bool[CachedButtons * StateCount];
+
+    /// <summary>Legacy <see cref="UnityEngine.Input"/> members that can fail independently (IL2CPP strips them one by one).</summary>
+    [Flags]
+    internal enum LegacyApi {
+        None = 0,
+        Key = 1,
+        MouseButton = 2,
+        MousePosition = 4,
+        MouseScroll = 8,
+        AnyKey = 16,
+        AnyKeyDown = 32,
+        Composition = 64,
+        All = Key | MouseButton | MousePosition | MouseScroll | AnyKey | AnyKeyDown | Composition,
+    }
+
+    /// <summary>Which legacy members to stop calling after <paramref name="e"/>. None for failures caused by the call itself.</summary>
+    internal static LegacyApi ClassifyLegacyFailure(Exception e, LegacyApi api) {
+        if (e is InvalidOperationException) {
+            // "You are trying to read Input using the UnityEngine.Input class, but you have switched active Input handling..."
+            return LegacyApi.All;
+        }
+
+        string type = e.GetType().Name;
+        if (type == "Il2CppException") {
+            string message = e.Message ?? string.Empty;
+            if (message.Contains("InvalidOperationException")) {
+                return LegacyApi.All;
+            }
+
+            if (message.Contains("ArgumentException") || message.Contains("UnityException")) {
+                return LegacyApi.None;
+            }
+        }
+
+        // UnityException: called off the main thread. ArgumentException: unknown button index.
+        return e is ArgumentException || type == "UnityException" ? LegacyApi.None : api;
+    }
+
+    private static bool LegacyUsable(LegacyApi api) => (_legacyBroken & api) == 0;
+
+    private static void OnLegacyFailure(Exception e, LegacyApi api) => _legacyBroken |= ClassifyLegacyFailure(e, api);
+
+    private static int[] CreateFrameStamps(int count) {
+        var stamps = new int[count];
+        for (int i = 0; i < count; i++) {
+            stamps[i] = -1;
+        }
+        return stamps;
+    }
+
+    // -1 (never cached) off the main thread, where Unity refuses the call, and in FixedUpdate,
+    // which runs before the Input System's per-frame update.
+    private static int CurrentFrame() {
+        try {
+            return Time.inFixedTimeStep ? -1 : Time.frameCount;
+        } catch {
+            return -1;
+        }
+    }
 
     private static Type? FindType(string typeName, string assemblyName) {
         Type? type = Type.GetType($"{typeName}, {assemblyName}");
@@ -65,69 +155,157 @@ public static class O5Input {
             return;
         }
 
-        t_Keyboard = FindType("UnityEngine.InputSystem.Keyboard", "Unity.InputSystem");
-        t_Key = FindType("UnityEngine.InputSystem.Key", "Unity.InputSystem");
-        t_ButtonControl = FindType("UnityEngine.InputSystem.Controls.ButtonControl", "Unity.InputSystem");
-        t_Mouse = FindType("UnityEngine.InputSystem.Mouse", "Unity.InputSystem");
-        t_Pointer = FindType("UnityEngine.InputSystem.Pointer", "Unity.InputSystem");
-
-        if (t_Keyboard != null) {
-            p_kbCurrent = t_Keyboard.GetProperty("current", BindingFlags.Public | BindingFlags.Static);
-            p_kbIndexer = t_Keyboard.GetProperty("Item", [t_Key!]);
-            p_kbAnyKey = t_Keyboard.GetProperty("anyKey", BindingFlags.Public | BindingFlags.Instance);
-            p_kbAllKeys = t_Keyboard.GetProperty("allKeys", BindingFlags.Public | BindingFlags.Instance);
-            p_btnIsPressed = t_ButtonControl!.GetProperty("isPressed");
-            p_btnWasPressed = t_ButtonControl.GetProperty("wasPressedThisFrame");
-            p_btnWasReleased = t_ButtonControl.GetProperty("wasReleasedThisFrame");
-        }
-
-        if (t_Mouse != null) {
-            p_mouseCurrent = t_Mouse.GetProperty("current", BindingFlags.Public | BindingFlags.Static);
-            p_leftBtn = t_Mouse.GetProperty("leftButton");
-            p_rightBtn = t_Mouse.GetProperty("rightButton");
-            p_middleBtn = t_Mouse.GetProperty("middleButton");
-            p_mouseScroll = t_Mouse.GetProperty("scroll");
-            p_mousePosition = t_Pointer!.GetProperty("position");
-            p_mouseDelta = t_Pointer.GetProperty("delta");
-            m_ReadV2 = t_Pointer.Assembly.GetType("UnityEngine.InputSystem.InputControl`1")!
-                .MakeGenericType(typeof(Vector2)).GetMethod("ReadValue");
-        }
-
-        _osAPI = Application.platform switch {
-            RuntimePlatform.WindowsPlayer or RuntimePlatform.WindowsEditor => new WinOsApi(),
-            RuntimePlatform.LinuxPlayer or RuntimePlatform.LinuxEditor => new LinuxOsApi(),
-            RuntimePlatform.OSXPlayer or RuntimePlatform.OSXEditor => new MacOsApi(),
-            _ => null,
-        };
-        _initialized = true;
-    }
-
-    private static object? GetActiveKeyboard() {
-        if (p_kbCurrent == null) {
-            return null;
+        try {
+            BindKeyboard();
+        } catch {
+            _currentKeyboard = null;
         }
 
         try {
-            object? kb = p_kbCurrent.GetValue(null);
-            if (kb != null && !ReferenceEquals(kb, _lastKeyboardInstance)) {
-                _lastKeyboardInstance = kb;
-                UpdateKeyControlsCache(kb);
-            }
-            return kb;
+            BindMouse();
+        } catch {
+            _currentMouse = null;
+        }
+
+        try {
+            _osAPI = CreateOsApi();
+        } catch {
+            _osAPI = null;
+        }
+        _initialized = true;
+    }
+
+    private static OsApi? CreateOsApi() => Application.platform switch {
+        RuntimePlatform.WindowsPlayer or RuntimePlatform.WindowsEditor => new WinOsApi(),
+        RuntimePlatform.LinuxPlayer or RuntimePlatform.LinuxEditor => new LinuxOsApi(),
+        RuntimePlatform.OSXPlayer or RuntimePlatform.OSXEditor => new MacOsApi(),
+        _ => null,
+    };
+
+    private static void BindButtonStates() {
+        if (_buttonState[Held] != null) {
+            return;
+        }
+
+        Type? button = FindType("UnityEngine.InputSystem.Controls.ButtonControl", "Unity.InputSystem");
+        _buttonState[Held] = InputBinder.Getter<bool>(button?.GetProperty("isPressed"));
+        _buttonState[Down] = InputBinder.Getter<bool>(button?.GetProperty("wasPressedThisFrame"));
+        _buttonState[Up] = InputBinder.Getter<bool>(button?.GetProperty("wasReleasedThisFrame"));
+    }
+
+    private static void BindKeyboard() {
+        Type? keyboard = FindType("UnityEngine.InputSystem.Keyboard", "Unity.InputSystem");
+        t_Key = FindType("UnityEngine.InputSystem.Key", "Unity.InputSystem");
+        if (keyboard == null || t_Key == null) {
+            return;
+        }
+
+        BindButtonStates();
+        p_kbIndexer = keyboard.GetProperty("Item", [t_Key]);
+        _kbAnyKey = InputBinder.Getter<object?>(keyboard.GetProperty("anyKey", BindingFlags.Public | BindingFlags.Instance));
+        _kbAllKeys = InputBinder.Getter<object?>(keyboard.GetProperty("allKeys", BindingFlags.Public | BindingFlags.Instance));
+        _currentKeyboard = InputBinder.StaticGetter(keyboard.GetProperty("current", BindingFlags.Public | BindingFlags.Static));
+    }
+
+    private static void BindMouse() {
+        Type? mouse = FindType("UnityEngine.InputSystem.Mouse", "Unity.InputSystem");
+        Type? pointer = FindType("UnityEngine.InputSystem.Pointer", "Unity.InputSystem");
+        if (mouse == null || pointer == null) {
+            return;
+        }
+
+        BindButtonStates();
+        _mouseButton[0] = InputBinder.Getter<object?>(mouse.GetProperty("leftButton"));
+        _mouseButton[1] = InputBinder.Getter<object?>(mouse.GetProperty("rightButton"));
+        _mouseButton[2] = InputBinder.Getter<object?>(mouse.GetProperty("middleButton"));
+        _mouseScrollControl = InputBinder.Getter<object?>(mouse.GetProperty("scroll"));
+        _mousePositionControl = InputBinder.Getter<object?>(pointer.GetProperty("position"));
+        _mouseDeltaControl = InputBinder.Getter<object?>(pointer.GetProperty("delta"));
+        _readVector2 = InputBinder.Method<Vector2>(pointer.Assembly.GetType("UnityEngine.InputSystem.InputControl`1")
+            ?.MakeGenericType(typeof(Vector2)).GetMethod("ReadValue", Type.EmptyTypes));
+        _currentMouse = InputBinder.StaticGetter(mouse.GetProperty("current", BindingFlags.Public | BindingFlags.Static));
+    }
+
+    private static object? GetActiveKeyboard() {
+        if (_currentKeyboard == null) {
+            return null;
+        }
+
+        int frame = CurrentFrame();
+        if (frame >= 0 && frame == _keyboardFrame) {
+            return _frameKeyboard;
+        }
+
+        object? kb;
+        try {
+            kb = _currentKeyboard();
         } catch {
             return null;
         }
+
+        if (kb != null && !SameInstance(kb, _lastKeyboardInstance)) {
+            lock (_keyControls) {
+                _keyControls.Clear();
+            }
+            UpdateKeyControlsCache(kb);
+            _lastKeyboardInstance = kb;
+        }
+
+        if (frame >= 0) {
+            _frameKeyboard = kb;
+            _keyboardFrame = frame;
+        }
+        return kb;
+    }
+
+    private static object? GetActiveMouse() {
+        if (_currentMouse == null) {
+            return null;
+        }
+
+        int frame = CurrentFrame();
+        if (frame >= 0 && frame == _mouseFrame) {
+            return _frameMouse;
+        }
+
+        // The Input System assembly can be present even when it has no active
+        // mouse device (for example, when the game is using the legacy backend).
+        object? mouse;
+        try {
+            mouse = _currentMouse();
+        } catch {
+            return null;
+        }
+
+        if (frame >= 0) {
+            _frameMouse = mouse;
+            _mouseFrame = frame;
+        }
+        return mouse;
+    }
+
+    private static bool SameInstance(object a, object? b) {
+        if (ReferenceEquals(a, b)) {
+            return true;
+        }
+#if IL2CPP
+        // Interop may hand out a new wrapper for the same native object.
+        return a is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase x
+            && b is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase y
+            && x.Pointer == y.Pointer;
+#else
+        return false;
+#endif
     }
 
     private static void UpdateKeyControlsCache(object kb) {
-        if (p_kbAllKeys == null) {
-            _cachedKeyControls = null;
+        _cachedKeyControls = null;
+        if (_kbAllKeys == null) {
             return;
         }
 
         try {
-            object? allKeysObj = p_kbAllKeys.GetValue(kb);
-            if (allKeysObj is System.Collections.IEnumerable enumerable) {
+            if (_kbAllKeys(kb) is System.Collections.IEnumerable enumerable) {
                 var list = new List<object>();
                 foreach (var item in enumerable) {
                     if (item != null) {
@@ -135,86 +313,90 @@ public static class O5Input {
                     }
                 }
                 _cachedKeyControls = list.ToArray();
-            } else {
-                _cachedKeyControls = null;
             }
         } catch {
-            _cachedKeyControls = null;
         }
     }
+
+    // The one-line readers below are NoInlining so Harmony patches on them reach already compiled callers.
 
     /// <summary>Whether a keyboard key is held.</summary>
     /// <param name="key">Key to query.</param>
-    public static bool GetKey(KeyCode key) {
-        EnsureInitialized();
-        if (TryReadKeyboardKey(p_btnIsPressed, key, out bool pressed) && pressed) {
-            return true;
-        }
-        return TryReadLegacyKey(key, 0);
-    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static bool GetKey(KeyCode key) => ReadKey(key, Held);
 
     /// <summary>Whether a keyboard key went down this frame.</summary>
     /// <param name="key">Key to query.</param>
-    public static bool GetKeyDown(KeyCode key) {
-        EnsureInitialized();
-        if (TryReadKeyboardKey(p_btnWasPressed, key, out bool pressed) && pressed) {
-            return true;
-        }
-        return TryReadLegacyKey(key, 1);
-    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static bool GetKeyDown(KeyCode key) => ReadKey(key, Down);
 
     /// <summary>Whether a keyboard key went up this frame.</summary>
     /// <param name="key">Key to query.</param>
-    public static bool GetKeyUp(KeyCode key) {
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static bool GetKeyUp(KeyCode key) => ReadKey(key, Up);
+
+    private static bool ReadKey(KeyCode key, int state) {
         EnsureInitialized();
-        if (TryReadKeyboardKey(p_btnWasReleased, key, out bool released) && released) {
-            return true;
+        if (TryReadKeyboardKey(key, state, out bool active)) {
+            if (active) {
+                _keyboardConfirmed[state] = true;
+                return true;
+            }
+            if (_keyboardConfirmed[state]) {
+                return false;
+            }
         }
-        return TryReadLegacyKey(key, 2);
+        return TryReadLegacyKey(key, state);
     }
 
     /// <summary>Whether a mouse button is held.</summary>
     /// <param name="btn">0 = left, 1 = right, 2 = middle.</param>
-    public static bool GetMouseButton(int btn) {
-        EnsureInitialized();
-        if (TryReadMouseButton(p_btnIsPressed, btn, out bool pressed) && pressed) {
-            return true;
-        }
-        return TryReadLegacyMouseButton(btn, 0);
-    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static bool GetMouseButton(int btn) => ReadMouseButton(btn, Held);
 
     /// <summary>Whether a mouse button went down this frame.</summary>
     /// <param name="btn">0 = left, 1 = right, 2 = middle.</param>
-    public static bool GetMouseButtonDown(int btn) {
-        EnsureInitialized();
-        if (TryReadMouseButton(p_btnWasPressed, btn, out bool pressed) && pressed) {
-            return true;
-        }
-        return TryReadLegacyMouseButton(btn, 1);
-    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static bool GetMouseButtonDown(int btn) => ReadMouseButton(btn, Down);
 
     /// <summary>Whether a mouse button went up this frame.</summary>
     /// <param name="btn">0 = left, 1 = right, 2 = middle.</param>
-    public static bool GetMouseButtonUp(int btn) {
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static bool GetMouseButtonUp(int btn) => ReadMouseButton(btn, Up);
+
+    private static bool ReadMouseButton(int btn, int state) {
         EnsureInitialized();
-        if (TryReadMouseButton(p_btnWasReleased, btn, out bool released) && released) {
-            return true;
+        int frame = btn >= 0 && btn < CachedButtons ? CurrentFrame() : -1;
+        if (frame < 0) {
+            return ReadMouseButtonUncached(btn, state);
         }
-        return TryReadLegacyMouseButton(btn, 2);
+
+        int slot = (btn * StateCount) + state;
+        if (_buttonFrame[slot] != frame) {
+            _buttonValue[slot] = ReadMouseButtonUncached(btn, state);
+            _buttonFrame[slot] = frame;
+        }
+        return _buttonValue[slot];
+    }
+
+    private static bool ReadMouseButtonUncached(int btn, int state) {
+        if (TryReadMouseButton(btn, state, out bool active)) {
+            if (active) {
+                _mouseConfirmed[state] = true;
+                return true;
+            }
+            if (_mouseConfirmed[state]) {
+                return false;
+            }
+        }
+        return TryReadLegacyMouseButton(btn, state);
     }
 
     /// <summary>True if any keyboard key or mouse button is currently held down.</summary>
     public static bool AnyKey {
         get {
             EnsureInitialized();
-#if !IL2CPP
-            try {
-                if (UnityEngine.Input.anyKey) {
-                    return true;
-                }
-            } catch { }
-#endif
-            return TryReadAnyKey(out bool held) && held;
+            return TryReadLegacyAnyKey() || TryReadAnyKey(Held);
         }
     }
 
@@ -222,14 +404,7 @@ public static class O5Input {
     public static bool AnyKeyDown {
         get {
             EnsureInitialized();
-#if !IL2CPP
-            try {
-                if (UnityEngine.Input.anyKeyDown) {
-                    return true;
-                }
-            } catch { }
-#endif
-            return TryReadAnyKeyDown(out bool down) && down;
+            return TryReadLegacyAnyKeyDown() || TryReadAnyKey(Down);
         }
     }
 
@@ -237,14 +412,7 @@ public static class O5Input {
     public static bool AnyKeyboardKeyDown {
         get {
             EnsureInitialized();
-#if !IL2CPP
-            try {
-                if (UnityEngine.Input.anyKeyDown) {
-                    return true;
-                }
-            } catch { }
-#endif
-            return TryReadAnyKeyboardKeyDown(out bool down) && down;
+            return TryReadLegacyAnyKeyDown() || IsAnyKeyControl(GetActiveKeyboard(), Down);
         }
     }
 
@@ -252,9 +420,14 @@ public static class O5Input {
     public static string CompositionString {
         get {
             EnsureInitialized();
+            if (!LegacyUsable(LegacyApi.Composition)) {
+                return string.Empty;
+            }
+
             try {
-                return UnityEngine.Input.compositionString;
-            } catch {
+                return LegacyCompositionString();
+            } catch (Exception e) {
+                OnLegacyFailure(e, LegacyApi.Composition);
                 return string.Empty;
             }
         }
@@ -274,31 +447,32 @@ public static class O5Input {
             return 0;
         }
 
-        try {
-            int legacyCount = 0;
-            for (int i = 0; i < legacyCandidateKeys.Length; i++) {
-                if (UnityEngine.Input.GetKeyDown(legacyCandidateKeys[i])) {
-                    legacyCount++;
-                }
+        int legacyCount = 0;
+        for (int i = 0; i < legacyCandidateKeys.Length && LegacyUsable(LegacyApi.Key); i++) {
+            if (TryReadLegacyKey(legacyCandidateKeys[i], Down)) {
+                legacyCount++;
             }
-            return legacyCount;
-        } catch {
-            return 0;
         }
+        return legacyCount;
     }
 
     /// <summary>Cursor position in screen pixels (Unity space, origin bottom-left).</summary>
     public static Vector2 MousePosition {
         get {
             EnsureInitialized();
-            try {
-                return UnityEngine.Input.mousePosition;
-            } catch {
-                if (TryReadMouseVector(p_mousePosition, out Vector2 position)) {
-                    return position;
-                }
-                return Vector2.zero;
+            int frame = CurrentFrame();
+            if (frame >= 0 && frame == _positionFrame) {
+                return _position;
             }
+
+            if (!TryReadLegacyVector(LegacyApi.MousePosition, out Vector2 position)) {
+                TryReadMouseVector(_mousePositionControl, out position);
+            }
+            if (frame >= 0) {
+                _position = position;
+                _positionFrame = frame;
+            }
+            return position;
         }
     }
 
@@ -316,6 +490,7 @@ public static class O5Input {
         set {
             EnsureInitialized();
             _osAPI?.SetCursorPosition(value.x, value.y);
+            _positionFrame = -1;
         }
     }
 
@@ -323,15 +498,17 @@ public static class O5Input {
     public static Vector2 MouseDelta {
         get {
             EnsureInitialized();
-            if (t_Mouse != null) {
-                try {
-                    return (Vector2)m_ReadV2!.Invoke(p_mouseDelta!.GetValue(p_mouseCurrent!.GetValue(null)), null)!;
-                } catch {
-                    return Vector2.zero;
-                }
+            int frame = CurrentFrame();
+            if (frame >= 0 && frame == _deltaFrame) {
+                return _delta;
             }
 
-            return Vector2.zero;
+            TryReadMouseVector(_mouseDeltaControl, out Vector2 delta);
+            if (frame >= 0) {
+                _delta = delta;
+                _deltaFrame = frame;
+            }
+            return delta;
         }
     }
 
@@ -339,39 +516,39 @@ public static class O5Input {
     public static Vector2 MouseScrollDelta {
         get {
             EnsureInitialized();
-            try {
-                return UnityEngine.Input.mouseScrollDelta;
-            } catch {
-                if (TryReadMouseVector(p_mouseScroll, out Vector2 delta)) {
-                    return delta;
-                }
-                return Vector2.zero;
+            int frame = CurrentFrame();
+            if (frame >= 0 && frame == _scrollFrame) {
+                return _scroll;
             }
+
+            if (!TryReadLegacyVector(LegacyApi.MouseScroll, out Vector2 scroll)) {
+                TryReadMouseVector(_mouseScrollControl, out scroll);
+            }
+            if (frame >= 0) {
+                _scroll = scroll;
+                _scrollFrame = frame;
+            }
+            return scroll;
         }
     }
 
+    // Null when the KeyCode has no Input System name. Cached per keyboard device.
     private static object? GetKeyControl(object kb, KeyCode key) {
-        if (p_kbIndexer == null) {
-            return null;
-        }
-
-        object[]? args;
-        lock (_keyIndexerArgsCache) {
-            if (!_keyIndexerArgsCache.TryGetValue(key, out args)) {
-                object? keyEnum = ParseKeyEnum(key);
-                args = keyEnum != null ? [keyEnum] : null;
-                _keyIndexerArgsCache[key] = args;
+        lock (_keyControls) {
+            if (_keyControls.TryGetValue(key, out object? control)) {
+                return control;
             }
-        }
 
-        if (args == null) {
-            return null;
-        }
-
-        try {
-            return p_kbIndexer.GetValue(kb, args);
-        } catch {
-            return null;
+            object? keyEnum = ParseKeyEnum(key);
+            if (keyEnum != null && p_kbIndexer != null) {
+                try {
+                    control = p_kbIndexer.GetValue(kb, [keyEnum]);
+                } catch {
+                    control = null;
+                }
+            }
+            _keyControls[key] = control;
+            return control;
         }
     }
 
@@ -393,41 +570,91 @@ public static class O5Input {
         }
     }
 
-    private static bool TryReadKeyboardKey(PropertyInfo? property, KeyCode key, out bool value) {
+    // False means the Input System could not answer, not that the key is up.
+    private static bool TryReadKeyboardKey(KeyCode key, int state, out bool value) {
         value = false;
-        if (property == null) {
+        object? kb = GetActiveKeyboard();
+        return kb != null && TryReadButton(GetKeyControl(kb, key), state, out value);
+    }
+
+    private static bool TryReadMouseButton(int btn, int state, out bool value) {
+        value = false;
+        if (btn < 0 || btn >= CachedButtons) {
             return false;
         }
 
-        object? kb = GetActiveKeyboard();
-        if (kb == null) {
+        object? mouse = GetActiveMouse();
+        Func<object, object?>? button = _mouseButton[btn];
+        if (mouse == null || button == null) {
             return false;
         }
 
         try {
-            object? control = GetKeyControl(kb, key);
-            if (control == null) {
-                return false;
-            }
+            return TryReadButton(button(mouse), state, out value);
+        } catch {
+            return false;
+        }
+    }
 
-            value = (bool)property.GetValue(control)!;
+    private static bool TryReadButton(object? control, int state, out bool value) {
+        value = false;
+        Func<object, bool>? read = _buttonState[state];
+        if (control == null || read == null) {
+            return false;
+        }
+
+        try {
+            value = read(control);
             return true;
         } catch {
             return false;
         }
     }
 
-    private static bool TryReadLegacyKey(KeyCode key, int state) {
+    private static bool TryReadMouseVector(Func<object, object?>? controlOf, out Vector2 value) {
+        value = Vector2.zero;
+        object? mouse = GetActiveMouse();
+        if (mouse == null || controlOf == null || _readVector2 == null) {
+            return false;
+        }
+
         try {
-            return state switch {
-                0 => UnityEngine.Input.GetKey(key),
-                1 => UnityEngine.Input.GetKeyDown(key),
-                2 => UnityEngine.Input.GetKeyUp(key),
-                _ => false,
-            };
+            object? control = controlOf(mouse);
+            if (control == null) {
+                return false;
+            }
+
+            value = _readVector2(control);
+            return true;
+        } catch {
+            value = Vector2.zero;
+            return false;
+        }
+    }
+
+    private static bool IsAnyKeyControl(object? kb, int state) {
+        if (kb == null || _kbAnyKey == null) {
+            return false;
+        }
+
+        try {
+            return TryReadButton(_kbAnyKey(kb), state, out bool active) && active;
         } catch {
             return false;
         }
+    }
+
+    private static bool TryReadAnyKey(int state) {
+        if (IsAnyKeyControl(GetActiveKeyboard(), state)) {
+            return true;
+        }
+
+        for (int i = 0; i < CachedButtons; i++) {
+            if (TryReadMouseButton(i, state, out bool active) && active) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool TryCountNewInputDownKeys(out int count) {
@@ -437,194 +664,168 @@ public static class O5Input {
             return false;
         }
 
-        if (p_kbAnyKey != null && p_btnWasPressed != null) {
-            try {
-                object? anyKey = p_kbAnyKey.GetValue(kb);
-                if (anyKey != null && !(bool)p_btnWasPressed.GetValue(anyKey)!) {
-                    return true;
-                }
-            } catch { }
-        }
-
-        if (_cachedKeyControls != null && p_btnWasPressed != null) {
-            try {
-                int c = 0;
-                for (int i = 0; i < _cachedKeyControls.Length; i++) {
-                    if ((bool)p_btnWasPressed.GetValue(_cachedKeyControls[i])!) {
-                        c++;
-                    }
-                }
-                count = c;
+        try {
+            if (_kbAnyKey != null && TryReadButton(_kbAnyKey(kb), Down, out bool any) && !any) {
                 return true;
-            } catch { }
+            }
+        } catch {
+        }
+
+        if (_cachedKeyControls != null) {
+            for (int i = 0; i < _cachedKeyControls.Length; i++) {
+                if (TryReadButton(_cachedKeyControls[i], Down, out bool down) && down) {
+                    count++;
+                }
+            }
         }
 
         return true;
     }
 
-    private static bool TryReadAnyKeyboardKeyDown(out bool value) {
-        value = false;
-        object? kb = GetActiveKeyboard();
-        if (kb == null) {
-            return false;
-        }
-
-        if (p_kbAnyKey != null && p_btnWasPressed != null) {
-            try {
-                object? anyKey = p_kbAnyKey.GetValue(kb);
-                if (anyKey != null) {
-                    value = (bool)p_btnWasPressed.GetValue(anyKey)!;
-                    return true;
-                }
-            } catch { }
-        }
-
-        return true;
-    }
-
-    private static bool TryReadAnyKeyDown(out bool value) {
-        value = false;
-        bool hasDevice = false;
-
-        object? kb = GetActiveKeyboard();
-        if (kb != null) {
-            hasDevice = true;
-            if (p_kbAnyKey != null && p_btnWasPressed != null) {
-                try {
-                    object? anyKey = p_kbAnyKey.GetValue(kb);
-                    if (anyKey != null && (bool)p_btnWasPressed.GetValue(anyKey)!) {
-                        value = true;
-                        return true;
-                    }
-                } catch { }
-            }
-        }
-
-        if (p_mouseCurrent != null && p_btnWasPressed != null) {
-            try {
-                object? mouse = p_mouseCurrent.GetValue(null);
-                if (mouse != null) {
-                    hasDevice = true;
-                    if (IsButtonActive(p_leftBtn, mouse, p_btnWasPressed) ||
-                        IsButtonActive(p_rightBtn, mouse, p_btnWasPressed) ||
-                        IsButtonActive(p_middleBtn, mouse, p_btnWasPressed)) {
-                        value = true;
-                        return true;
-                    }
-                }
-            } catch { }
-        }
-
-        return hasDevice;
-    }
-
-    private static bool TryReadAnyKey(out bool value) {
-        value = false;
-        bool hasDevice = false;
-
-        object? kb = GetActiveKeyboard();
-        if (kb != null) {
-            hasDevice = true;
-            if (p_kbAnyKey != null && p_btnIsPressed != null) {
-                try {
-                    object? anyKey = p_kbAnyKey.GetValue(kb);
-                    if (anyKey != null && (bool)p_btnIsPressed.GetValue(anyKey)!) {
-                        value = true;
-                        return true;
-                    }
-                } catch { }
-            }
-        }
-
-        if (p_mouseCurrent != null && p_btnIsPressed != null) {
-            try {
-                object? mouse = p_mouseCurrent.GetValue(null);
-                if (mouse != null) {
-                    hasDevice = true;
-                    if (IsButtonActive(p_leftBtn, mouse, p_btnIsPressed) ||
-                        IsButtonActive(p_rightBtn, mouse, p_btnIsPressed) ||
-                        IsButtonActive(p_middleBtn, mouse, p_btnIsPressed)) {
-                        value = true;
-                        return true;
-                    }
-                }
-            } catch { }
-        }
-
-        return hasDevice;
-    }
-
-    private static bool IsButtonActive(PropertyInfo? btnProp, object mouse, PropertyInfo stateProp) {
-        if (btnProp == null) {
+    private static bool TryReadLegacyKey(KeyCode key, int state) {
+        if (!LegacyUsable(LegacyApi.Key)) {
             return false;
         }
 
         try {
-            object? btn = btnProp.GetValue(mouse);
-            return btn != null && (bool)stateProp.GetValue(btn)!;
-        } catch {
-            return false;
-        }
-    }
-
-    private static bool TryReadMouseButton(PropertyInfo? property, int btn, out bool value) {
-        value = false;
-        if (property == null || p_mouseCurrent == null) {
-            return false;
-        }
-
-        try {
-            // The Input System assembly can be present even when it has no active
-            // mouse device (for example, when the game is using the legacy backend).
-            object? mouse = p_mouseCurrent.GetValue(null);
-            PropertyInfo? buttonProperty = btn switch {
-                0 => p_leftBtn,
-                1 => p_rightBtn,
-                2 => p_middleBtn,
-                _ => null,
-            };
-            object? button = buttonProperty?.GetValue(mouse);
-            if (button == null) {
-                return false;
-            }
-
-            value = (bool)property.GetValue(button)!;
-            return true;
-        } catch {
-            return false;
-        }
-    }
-
-    private static bool TryReadMouseVector(PropertyInfo? controlProperty, out Vector2 value) {
-        value = Vector2.zero;
-        if (controlProperty == null || p_mouseCurrent == null || m_ReadV2 == null) {
-            return false;
-        }
-
-        try {
-            object? mouse = p_mouseCurrent.GetValue(null);
-            object? control = controlProperty.GetValue(mouse);
-            if (control == null) {
-                return false;
-            }
-
-            value = (Vector2)m_ReadV2.Invoke(control, null)!;
-            return true;
-        } catch {
+            return LegacyKey(key, state);
+        } catch (Exception e) {
+            OnLegacyFailure(e, LegacyApi.Key);
             return false;
         }
     }
 
     private static bool TryReadLegacyMouseButton(int btn, int state) {
-        try {
-            return state switch {
-                0 => UnityEngine.Input.GetMouseButton(btn),
-                1 => UnityEngine.Input.GetMouseButtonDown(btn),
-                2 => UnityEngine.Input.GetMouseButtonUp(btn),
-                _ => false,
-            };
-        } catch {
+        if (!LegacyUsable(LegacyApi.MouseButton)) {
             return false;
         }
+
+        try {
+            return LegacyMouseButton(btn, state);
+        } catch (Exception e) {
+            OnLegacyFailure(e, LegacyApi.MouseButton);
+            return false;
+        }
+    }
+
+    private static bool TryReadLegacyVector(LegacyApi api, out Vector2 value) {
+        value = Vector2.zero;
+        if (!LegacyUsable(api)) {
+            return false;
+        }
+
+        try {
+            value = api == LegacyApi.MousePosition ? LegacyMousePosition() : LegacyMouseScroll();
+            return true;
+        } catch (Exception e) {
+            OnLegacyFailure(e, api);
+            return false;
+        }
+    }
+
+    private static bool TryReadLegacyAnyKey() {
+#if !IL2CPP
+        if (LegacyUsable(LegacyApi.AnyKey)) {
+            try {
+                return LegacyAnyKey();
+            } catch (Exception e) {
+                OnLegacyFailure(e, LegacyApi.AnyKey);
+            }
+        }
+#endif
+        return false;
+    }
+
+    private static bool TryReadLegacyAnyKeyDown() {
+#if !IL2CPP
+        if (LegacyUsable(LegacyApi.AnyKeyDown)) {
+            try {
+                return LegacyAnyKeyDown();
+            } catch (Exception e) {
+                OnLegacyFailure(e, LegacyApi.AnyKeyDown);
+            }
+        }
+#endif
+        return false;
+    }
+
+    // Raw legacy calls stay out of line: a missing module or stripped member throws while the JIT compiles
+    // the method that names it, which has to happen inside the callers' try blocks.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool LegacyKey(KeyCode key, int state) => state switch {
+        Held => UnityEngine.Input.GetKey(key),
+        Down => UnityEngine.Input.GetKeyDown(key),
+        Up => UnityEngine.Input.GetKeyUp(key),
+        _ => false,
+    };
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool LegacyMouseButton(int btn, int state) => state switch {
+        Held => UnityEngine.Input.GetMouseButton(btn),
+        Down => UnityEngine.Input.GetMouseButtonDown(btn),
+        Up => UnityEngine.Input.GetMouseButtonUp(btn),
+        _ => false,
+    };
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector2 LegacyMousePosition() => UnityEngine.Input.mousePosition;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector2 LegacyMouseScroll() => UnityEngine.Input.mouseScrollDelta;
+
+#if !IL2CPP
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool LegacyAnyKey() => UnityEngine.Input.anyKey;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool LegacyAnyKeyDown() => UnityEngine.Input.anyKeyDown;
+#endif
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static string LegacyCompositionString() => UnityEngine.Input.compositionString;
+}
+
+/// <summary>Turns reflected members into delegates, so hot reads skip reflection and boxing. Falls back to reflection when a delegate cannot be bound.</summary>
+internal static class InputBinder {
+    /// <summary>Instance property getter, or null when <paramref name="property"/> has none.</summary>
+    public static Func<object, TResult>? Getter<TResult>(PropertyInfo? property) => Method<TResult>(property?.GetGetMethod());
+
+    /// <summary>Parameterless instance method, or null when <paramref name="method"/> is null.</summary>
+    public static Func<object, TResult>? Method<TResult>(MethodInfo? method) {
+        if (method == null) {
+            return null;
+        }
+
+        try {
+            return (Func<object, TResult>)typeof(InputBinder)
+                .GetMethod(nameof(BindInstance), BindingFlags.NonPublic | BindingFlags.Static)!
+                .MakeGenericMethod(method.DeclaringType!, method.ReturnType, typeof(TResult))
+                .Invoke(null, [method])!;
+        } catch {
+            return target => (TResult)method.Invoke(target, null)!;
+        }
+    }
+
+    /// <summary>Static property getter, or null when <paramref name="property"/> has none.</summary>
+    public static Func<object?>? StaticGetter(PropertyInfo? property) {
+        MethodInfo? method = property?.GetGetMethod();
+        if (method == null) {
+            return null;
+        }
+
+        try {
+            return (Func<object?>)Delegate.CreateDelegate(typeof(Func<object>), method);
+        } catch {
+            return () => method.Invoke(null, null);
+        }
+    }
+
+    private static Func<object, TResult> BindInstance<TTarget, TValue, TResult>(MethodInfo method) where TTarget : class {
+        var call = (Func<TTarget, TValue>)Delegate.CreateDelegate(typeof(Func<TTarget, TValue>), method);
+        if (call is Func<TTarget, TResult> typed) {
+            return target => typed((TTarget)target);
+        }
+
+        return target => (TResult)(object)call((TTarget)target)!;
     }
 }

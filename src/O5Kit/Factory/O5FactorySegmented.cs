@@ -46,8 +46,7 @@ public static partial class O5Factory {
         maskRect.offsetMax = Vector2.zero;
 
         Image maskImg = maskObj.AddComponent<Image>();
-        maskImg.sprite = ctx.Sprites.RoundedControl;
-        maskImg.type = Image.Type.Sliced;
+        SetSliced(ctx, maskImg, ctx.Sprites.RoundedControl);
         maskImg.color = normalColor;
 
         Mask mask = maskObj.AddComponent<Mask>();
@@ -71,8 +70,7 @@ public static partial class O5Factory {
         outlineRect.offsetMax = Vector2.zero;
 
         Image outlineImg = outlineObj.AddComponent<Image>();
-        outlineImg.sprite = ctx.Sprites.RoundedOutline;
-        outlineImg.type = Image.Type.Sliced;
+        SetSliced(ctx, outlineImg, ctx.Sprites.RoundedOutline);
         outlineImg.color = borderColor;
         outlineImg.raycastTarget = false;
 

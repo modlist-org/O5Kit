@@ -60,8 +60,7 @@ public static partial class O5Factory {
         headerLayout.minHeight = 38f;
 
         var headerImg = headerGo.AddComponent<Image>();
-        headerImg.sprite = ctx.Sprites.RoundedControl;
-        headerImg.type = Image.Type.Sliced;
+        SetSliced(ctx, headerImg, ctx.Sprites.RoundedControl);
         headerImg.color = theme.CardHeader;
 
         var headerHLayout = headerGo.AddComponent<HorizontalLayoutGroup>();
@@ -114,22 +113,25 @@ public static partial class O5Factory {
                 isCurrentActive ? O5Icons.Circle : O5Icons.ToggleCircle
             );
 
+            toggleTween?.Kill();
             if (!animate) {
-                toggleVisualIcon.fontSize = 26f;
+                toggleVisualRect.localScale = Vector3.one;
                 toggleVisualIcon.color = isCurrentActive ? curTheme.ObjectActive : curTheme.ObjectInactive;
                 return;
             }
 
-            toggleVisualIcon.fontSize = 30f;
+            // Scale, not font size: the latter regenerates the glyph mesh every frame.
+            const float popScale = 30f / 26f;
+            toggleVisualRect.localScale = new Vector3(popScale, popScale, 1f);
             var tvi = toggleVisualIcon;
             var target = isCurrentActive ? curTheme.ObjectActive : curTheme.ObjectInactive;
             Color startColor = tvi.color;
-            toggleTween?.Kill();
             toggleTween = ctx.Tween.TweenFloat(
                 () => 0f,
                 t => {
                     if (tvi) {
-                        tvi.fontSize = Mathf.LerpUnclamped(30f, 26f, t);
+                        float s = Mathf.LerpUnclamped(popScale, 1f, t);
+                        toggleVisualRect.localScale = new Vector3(s, s, 1f);
                         tvi.color = Color.LerpUnclamped(startColor, target, t);
                     }
                 },
@@ -249,8 +251,7 @@ public static partial class O5Factory {
         contentLayout.childForceExpandHeight = false;
 
         var contentImg = contentGo.AddComponent<Image>();
-        contentImg.sprite = ctx.Sprites.RoundedControl;
-        contentImg.type = Image.Type.Sliced;
+        SetSliced(ctx, contentImg, ctx.Sprites.RoundedControl);
         contentImg.color = theme.CardPanel;
         contentGo.AddComponent<RectMask2D>();
 
@@ -263,17 +264,17 @@ public static partial class O5Factory {
         float expandedContentHeight = -1f;
 
         void RebuildCardLayout() {
-            LayoutRebuilder.ForceRebuildLayoutImmediate(contentRect);
-            LayoutRebuilder.ForceRebuildLayoutImmediate(cardRect);
-            Transform? parentTransform = cardGo.transform.parent;
-            while (parentTransform != null) {
-                var parentRect = parentTransform.GetComponent<RectTransform>();
-                if (parentRect != null) {
-                    LayoutRebuilder.ForceRebuildLayoutImmediate(parentRect);
-                }
-
-                parentTransform = parentTransform.parent;
+            if (cardGo) {
+                RebuildLayoutRoot(cardRect);
             }
+        }
+
+        void KillFoldTweens() {
+            foreach (var h in foldoutTweens) {
+                h.Kill();
+            }
+
+            foldoutTweens.Clear();
         }
 
         var titleOvent = titleTriggerGo.AddComponent<OventHandler>();
@@ -282,9 +283,9 @@ public static partial class O5Factory {
                 return;
             }
 
-            if (isExpanded) {
+            // An enabled element means a fold is still running and the rect holds a partial height.
+            if (isExpanded && !contentElement.enabled) {
                 RebuildCardLayout();
-                Canvas.ForceUpdateCanvases();
                 expandedContentHeight = Math.Max(0f, contentRect.rect.height);
             }
 
@@ -305,6 +306,8 @@ public static partial class O5Factory {
 
             if (isExpanded) {
                 LayoutRebuilder.ForceRebuildLayoutImmediate(contentRect);
+                // Rows may have changed while folded. The group's own value ignores the height override.
+                targetHeight = expandedContentHeight = Math.Max(0f, contentLayout.preferredHeight);
             }
 
             var ce = contentElement;
@@ -322,22 +325,25 @@ public static partial class O5Factory {
             var curTheme = ctx.Theme;
             Color foldColorTarget = expanding ? curTheme.ObjectActive : curTheme.ObjectInactive;
             Color foldStartColor = fi.color;
-            foreach (var h in foldoutTweens) {
-                h.Kill();
-            }
-
-            foldoutTweens.Clear();
+            KillFoldTweens();
             foldoutTweens.Add(ctx.Tween.TweenFloat(
                 () => 0f,
                 t => {
-                    if (ce) {
-                        ce.preferredHeight = Math.Max(0f, Mathf.LerpUnclamped(currentHeight, targetHeight, t));
+                    if (!ce) {
+                        // The card was destroyed mid-fold.
+                        KillFoldTweens();
+                        return;
                     }
 
-                    RebuildCardLayout();
+                    // Dirties the layout, which uGUI rebuilds once before rendering.
+                    ce.preferredHeight = Math.Max(0f, Mathf.LerpUnclamped(currentHeight, targetHeight, t));
                 },
                 1f, 0.18f,
                 onComplete: () => {
+                    if (!cardGo) {
+                        return;
+                    }
+
                     if (expanding && ce) {
                         ce.enabled = false;
                     } else if (!expanding && cg) {

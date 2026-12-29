@@ -9,8 +9,10 @@ using UnityEngine.UI;
 namespace O5Kit.Core;
 
 /// <summary>Base of every O5Kit control. Tickable, blockable, disposable.</summary>
-public abstract class O5Object {
-    private static readonly List<O5Object> _tickables = new();
+public abstract class O5Object : IO5TickSlot {
+    private static readonly O5TickList<O5Object> _ticks = new();
+    // Read by reflection as IList (Overlayer UIKeyboardNav, UISound). May contain null holes during TickAll.
+    private static readonly List<O5Object?> _tickables = _ticks.Items;
 
     /// <summary>Owning kit context. Never shared across consumers.</summary>
     public O5Context Ctx { get; }
@@ -163,6 +165,12 @@ public abstract class O5Object {
     private ITweenHandle? _changeTween;
     private float _changeProgress = 1f;
     private float _changeStart = -1f;
+    // Tween value minus shown progress: lets a new change rewind the bar without restarting the tween.
+    private float _changeOffset;
+    private float _changeTweenValue;
+    private Vector3 _changePlacedAt;
+    private Rect _changePlacedRect;
+    private List<CanvasGroup>? _changeGroups;
 
     /// <summary>Seconds since the running change flash started, or -1 when none is showing.</summary>
     public float ChangeFlashElapsed {
@@ -177,7 +185,7 @@ public abstract class O5Object {
     /// <summary>
     /// Lights a rounded bar in the empty gutter left of the control, as tall as the control
     /// (a little shorter), then fades it out: the value was changed from outside, not by the
-    /// pointer on this control. Calling it again restarts at full brightness.
+    /// pointer on this control. Calling it again returns the running flash to full brightness.
     /// </summary>
     /// <param name="elapsed">Seconds already played (to carry a flash over to a rebuilt control).</param>
     public void FlashExternalChange(float elapsed = 0f) {
@@ -189,19 +197,51 @@ public abstract class O5Object {
             return;
         }
 
+        bool running = _changeProgress < 1f && _changeBar && _changeTween is { IsAlive: true };
         var bar = EnsureChangeBar();
-        PlaceChangeBar(bar);
-        _changeTween?.Kill();
+        if (!running || Rect.localPosition != _changePlacedAt || Rect.rect != _changePlacedRect) {
+            _changePlacedAt = Rect.localPosition;
+            _changePlacedRect = Rect.rect;
+            PlaceChangeBar(bar);
+        }
+
         _changeStart = Time.unscaledTime - elapsed;
         _changeProgress = start;
+        if (running) {
+            // A value synced every frame lands here: no new tween, no new layout pass.
+            _changeOffset = _changeTweenValue - start;
+            ApplyChangeBar();
+            return;
+        }
+
+        CollectChangeGroups(bar.transform.parent);
         ApplyChangeBar();
+        PlayChangeFade();
+    }
+
+    private void PlayChangeFade() {
+        float from = _changeProgress;
+        _changeOffset = 0f;
+        _changeTweenValue = from;
+        _changeTween?.Kill();
         _changeTween = Ctx.Tween.TweenFloat(
-            () => _changeProgress,
+            () => from,
             v => {
-                _changeProgress = v;
+                if (IsDisposed) {
+                    return;
+                }
+                _changeTweenValue = v;
+                _changeProgress = Mathf.Clamp01(v - _changeOffset);
                 ApplyChangeBar();
             },
-            1f, ChangeFlashDuration * (1f - start), null, O5Ease.Linear);
+            1f, ChangeFlashDuration * (1f - from),
+            () => {
+                // Rewound while running: the tween is over but the fade is not.
+                if (!IsDisposed && _changeProgress < 1f) {
+                    PlayChangeFade();
+                }
+            },
+            O5Ease.Linear);
     }
 
     /// <summary>For a control's own <c>Set(value, notify)</c>: flashes when the shown value
@@ -225,7 +265,7 @@ public abstract class O5Object {
         rect.anchorMin = rect.anchorMax = new Vector2(0.5f, 0.5f);
         rect.pivot = new Vector2(0.5f, 0.5f);
         var image = go.AddComponent<Image>();
-        image.sprite = Ctx.Shapes.Get(new O5Shape(ChangeBarWidth * 0.5f));
+        Ctx.Shapes.Assign(image, new O5Shape(ChangeBarWidth * 0.5f));
         image.type = Image.Type.Sliced;
         image.raycastTarget = false;
         image.color = Color.clear;
@@ -243,7 +283,10 @@ public abstract class O5Object {
     // content), or else the gap to the first ancestor that starts further left (a scroll view's inset).
     private void PlaceChangeBar(Image bar) {
         var rect = bar.rectTransform;
-        rect.SetAsLastSibling();
+        // Reordering dirties the parent's layout: only when the bar would draw under its control.
+        if (rect.parent == Rect.parent && rect.GetSiblingIndex() < Rect.GetSiblingIndex()) {
+            rect.SetAsLastSibling();
+        }
         Rect.GetWorldCornersSafe(_corners);
         float controlLeft = _corners[0].x;
         float? center = null;
@@ -303,15 +346,29 @@ public abstract class O5Object {
         c.a = alpha;
         _changeBar.color = c;
         if (_changeBarGroup != null && _changeBarGroup) {
-            _changeBarGroup.alpha = alpha > 0f ? InheritedAlpha(_changeBar.transform.parent) : 1f;
+            _changeBarGroup.alpha = alpha > 0f ? InheritedAlpha() : 1f;
+        }
+    }
+
+    private void CollectChangeGroups(Transform? from) {
+        _changeGroups ??= new List<CanvasGroup>();
+        _changeGroups.Clear();
+        for (Transform? t = from; t != null; t = t.parent) {
+            var group = t.GetComponent<CanvasGroup>();
+            if (group != null) {
+                _changeGroups.Add(group);
+            }
         }
     }
 
     // What the parents' canvas groups would multiply in, minus the dimming of blocked controls.
-    private static float InheritedAlpha(Transform? from) {
+    private float InheritedAlpha() {
         float alpha = 1f;
-        for (Transform? t = from; t != null; t = t.parent) {
-            var group = t.GetComponent<CanvasGroup>();
+        if (_changeGroups == null) {
+            return alpha;
+        }
+        for (int i = 0; i < _changeGroups.Count; i++) {
+            var group = _changeGroups[i];
             if (group == null || !group.enabled) {
                 continue;
             }
@@ -343,6 +400,7 @@ public abstract class O5Object {
             UnityEngine.Object.Destroy(_changeBar.gameObject);
         }
         _changeBar = null;
+        _changeGroups = null;
         if (EnabledWhen != null) {
             Ctx.EnabledChanged -= ApplyEnabled;
         }
@@ -353,10 +411,28 @@ public abstract class O5Object {
     }
 
     /// <summary>Opts into per-frame <see cref="Tick"/> calls.</summary>
-    protected void RegisterTick() => _tickables.Add(this);
+    protected void RegisterTick() {
+        _tickObject = Rect ? Rect.gameObject : null;
+        _ticksWhileInactive = this is O5Watcher || GetType().Assembly != typeof(O5Object).Assembly;
+        _ticks.Add(this);
+    }
 
     /// <summary>Opts out of per-frame <see cref="Tick"/> calls.</summary>
-    protected void UnregisterTick() => _tickables.Remove(this);
+    protected void UnregisterTick() => _ticks.Remove(this);
+
+    /// <summary>
+    /// Whether <see cref="Tick"/> also runs while <see cref="Rect"/> is inactive in the hierarchy. Defaults to
+    /// false for O5Kit's own controls, which get one trailing tick after they are hidden, and to true for
+    /// <see cref="O5Watcher"/> and controls defined outside O5Kit.
+    /// </summary>
+    protected virtual bool TicksWhileInactive => _ticksWhileInactive;
+
+    int IO5TickSlot.TickIndex { get; set; } = -1;
+
+    private GameObject? _tickObject;
+    private bool _ticksWhileInactive;
+    private bool _tickedActive = true;
+    private bool _tickFaultLogged;
 
     /// <summary>
     /// Disposes controls whose GameObject died without <see cref="Dispose"/>
@@ -368,16 +444,15 @@ public abstract class O5Object {
     public static int PurgeDead() {
         _blockedGroups.RemoveWhere(group => group == null || !group);
         int removed = 0;
-        for (int i = _tickables.Count - 1; i >= 0; i--) {
-            O5Object t;
-            try {
-                t = _tickables[i];
-            } catch {
+        for (int i = _ticks.Count - 1; i >= 0; i--) {
+            // Disposing can drop more than one entry.
+            O5Object? t = i < _ticks.Count ? _ticks[i] : null;
+            if (t == null) {
                 continue;
             }
             bool dead;
             try {
-                dead = t == null || t.IsDisposed || t.Rect == null;
+                dead = t.IsDisposed || t.Rect == null;
             } catch {
                 dead = true;
             }
@@ -385,13 +460,10 @@ public abstract class O5Object {
                 continue;
             }
             try {
-                t?.Dispose();
+                t.Dispose();
             } catch {
             }
-            try {
-                _tickables.RemoveAt(i);
-            } catch {
-            }
+            _ticks.Remove(t);
             removed++;
         }
         return removed;
@@ -401,10 +473,115 @@ public abstract class O5Object {
     public virtual void Tick() {
     }
 
-    /// <summary>Ticks every registered control. Call once per frame.</summary>
-    public static void TickAll() {
-        for (int i = 0; i < _tickables.Count; i++) {
-            _tickables[i].Tick();
+    private static readonly Action<O5Object> _tickOne = t => t.TickIfNeeded();
+
+    /// <summary>Ticks every registered control. Call once per frame. An exception in one control does not stop the others.</summary>
+    public static void TickAll() => _ticks.ForEach(_tickOne);
+
+    private void TickIfNeeded() {
+        try {
+            if (!TicksWhileInactive) {
+                bool active = _tickObject != null && _tickObject.activeInHierarchy;
+                // The trailing tick lets a hidden control drop its hover and release its input focus.
+                if (!active && !_tickedActive) {
+                    return;
+                }
+                _tickedActive = active;
+            }
+            Tick();
+        } catch (Exception e) {
+            // A control destroyed without Dispose() fails here until PurgeDead(): expected, not worth a log.
+            bool destroyed = _tickObject is not null && !_tickObject;
+            if (!_tickFaultLogged && !destroyed) {
+                _tickFaultLogged = true;
+                Debug.LogError($"[O5Kit] Tick failed for '{Id}' ({GetType().Name}), further errors from it are not logged: {e}");
+            }
         }
+    }
+}
+
+/// <summary>Index storage for <see cref="O5TickList{T}"/>.</summary>
+internal interface IO5TickSlot {
+    /// <summary>Position in the list, or -1 when absent.</summary>
+    int TickIndex { get; set; }
+}
+
+/// <summary>
+/// Unordered list with O(1) removal through an index stored on the item. Items removed during
+/// <see cref="ForEach"/> leave a hole that is closed afterwards, so no other item is skipped or visited twice.
+/// </summary>
+internal sealed class O5TickList<T> where T : class, IO5TickSlot {
+    private readonly List<T?> _items = new();
+    private int _iterating;
+    private bool _holes;
+
+    /// <summary>Underlying list instance for legacy reflection readers (may contain null holes while iterating).</summary>
+    internal List<T?> Items => _items;
+
+    /// <summary>Slots in use, including holes left during iteration.</summary>
+    public int Count => _items.Count;
+
+    /// <summary>Item at a slot, or null for a hole.</summary>
+    public T? this[int index] => _items[index];
+
+    /// <summary>Appends <paramref name="item"/>. No-op when already present.</summary>
+    public void Add(T item) {
+        if (item.TickIndex >= 0) {
+            return;
+        }
+        item.TickIndex = _items.Count;
+        _items.Add(item);
+    }
+
+    /// <summary>Removes <paramref name="item"/>. No-op when absent.</summary>
+    public void Remove(T item) {
+        int index = item.TickIndex;
+        if (index < 0) {
+            return;
+        }
+        item.TickIndex = -1;
+        if (_iterating > 0) {
+            _items[index] = null;
+            _holes = true;
+            return;
+        }
+
+        int last = _items.Count - 1;
+        T? moved = _items[last];
+        _items[index] = moved;
+        _items.RemoveAt(last);
+        if (index != last && moved != null) {
+            moved.TickIndex = index;
+        }
+    }
+
+    /// <summary>Visits every item, including ones added by <paramref name="visit"/>.</summary>
+    public void ForEach(Action<T> visit) {
+        _iterating++;
+        try {
+            for (int i = 0; i < _items.Count; i++) {
+                T? item = _items[i];
+                if (item != null) {
+                    visit(item);
+                }
+            }
+        } finally {
+            if (--_iterating == 0 && _holes) {
+                _holes = false;
+                CloseHoles();
+            }
+        }
+    }
+
+    private void CloseHoles() {
+        int kept = 0;
+        for (int i = 0; i < _items.Count; i++) {
+            T? item = _items[i];
+            if (item != null) {
+                item.TickIndex = kept;
+                _items[kept++] = item;
+            }
+        }
+        _items.RemoveRange(kept, _items.Count - kept);
     }
 }

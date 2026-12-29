@@ -14,6 +14,93 @@ using static UnityEngine.EventSystems.PointerEventData;
 namespace O5Kit.Factory;
 
 public static partial class O5Factory {
+    /// <summary>
+    /// Returns the callback that moves a dropdown row between header and list height. The first call snaps, and a
+    /// call that changes nothing starts no tween.
+    /// </summary>
+    private static Action ListHeightUpdater(
+        O5Context ctx,
+        Transform parent,
+        CanvasGroup list,
+        float headerHeight,
+        float listGap,
+        Func<bool> isDisposed,
+        Func<bool> isExpanded,
+        Func<int> rowCount,
+        Action<ITweenHandle?> setHeightTween
+    ) {
+        LayoutElement? row = parent.GetComponent<LayoutElement>();
+        RectTransform? rowRect = parent.AsRectTransform();
+        ITweenHandle? heightTween = null, fadeTween = null;
+        float lastHeight = -1f;
+        bool lastExpanded = false;
+
+        return () => {
+            if (isDisposed()) {
+                return;
+            }
+
+            bool expanded = isExpanded();
+            float targetHeight = headerHeight;
+            if (expanded) {
+                targetHeight += listGap + rowCount() * ctx.Theme.ControlHeightFor(ctx.Theme.FontSizeBody);
+            }
+
+            bool first = lastHeight < 0f;
+            bool settled = heightTween is { IsAlive: true } || !row || Mathf.Approximately(row!.preferredHeight, targetHeight);
+            if (!first && expanded == lastExpanded && Mathf.Approximately(targetHeight, lastHeight) && settled) {
+                return;
+            }
+
+            lastHeight = targetHeight;
+            lastExpanded = expanded;
+            float targetAlpha = expanded ? 1f : 0f;
+            heightTween = null;
+            setHeightTween(null);
+            fadeTween?.Kill();
+
+            if (first) {
+                if (row) {
+                    row!.preferredHeight = targetHeight;
+                }
+                if (list) {
+                    list.alpha = targetAlpha;
+                }
+                return;
+            }
+
+            if (row) {
+                float startHeight = row!.preferredHeight;
+                heightTween = ctx.Tween.TweenFloat(
+                    () => 0f,
+                    t => {
+                        if (row) {
+                            // Dirties the layout, which uGUI rebuilds once before rendering.
+                            row.preferredHeight = Mathf.LerpUnclamped(startHeight, targetHeight, t);
+                        }
+                    },
+                    1f, 0.14f,
+                    () => {
+                        if (rowRect) {
+                            RebuildLayoutRoot(rowRect!);
+                        }
+                    },
+                    O5Ease.OutBack);
+                setHeightTween(heightTween);
+            }
+
+            float startAlpha = list ? list.alpha : targetAlpha;
+            fadeTween = ctx.Tween.TweenFloat(
+                () => 0f,
+                t => {
+                    if (list) {
+                        list.alpha = Mathf.LerpUnclamped(startAlpha, targetAlpha, t);
+                    }
+                },
+                1f, 0.16f);
+        };
+    }
+
     /// <summary>Builds a single-select dropdown with an animated list.</summary>
     /// <param name="ctx">Owning kit context.</param>
     /// <param name="parent">Parent transform. Needs a <see cref="UnityEngine.UI.LayoutElement"/> for height animation.</param>
@@ -48,6 +135,7 @@ public static partial class O5Factory {
         TMPro.TextMeshProUGUI tmp = ControlText(ctx, rect, ctx.Theme.FontSizeBody);
         tmp.text = options.Value != null ? options.Display(options.Value) : "";
         tmp.rectTransform.offsetMax = new Vector2(-48f, 0f);
+        tmp.raycastTarget = false;
         tmp.enableWordWrapping = false;
         tmp.overflowMode = TMPro.TextOverflowModes.Ellipsis;
 
@@ -94,8 +182,7 @@ public static partial class O5Factory {
         listRect.offsetMax = new Vector2(0f, -(headerH + listGap));
 
         Image listBg = list.AddComponent<Image>();
-        listBg.sprite = ctx.Sprites.RoundedControl;
-        listBg.type = Image.Type.Sliced;
+        SetSliced(ctx, listBg, ctx.Sprites.RoundedControl);
         listBg.color = ctx.Theme.ObjectBG;
 
         VerticalLayoutGroup layout = list.AddComponent<VerticalLayoutGroup>();
@@ -128,60 +215,13 @@ public static partial class O5Factory {
             indicatorRect
         );
 
-        LayoutElement? parentLayout = parent.GetComponent<LayoutElement>();
-        List<ITweenHandle> layoutTweens = new();
-        void UpdateHeight() {
-            if (dropdown.IsDisposed) {
-                return;
-            }
-
-            float rowHeight = ctx.Theme.ControlHeightFor(ctx.Theme.FontSizeBody);
-            float spacing = layout.spacing;
-
-            float listHeight = (dropdown.Values.Count * rowHeight) + spacing;
-
-            float targetHeight = dropdown.Expanded ? ((headerH + listGap) + listHeight) : headerH;
-            float targetAlpha = dropdown.Expanded ? 1f : 0f;
-
-            foreach (var h in layoutTweens) {
-                h.Kill();
-            }
-
-            layoutTweens.Clear();
-            dropdown.LayoutSeq?.Kill();
-
-            if (parentLayout) {
-                float startHeight = parentLayout.preferredHeight;
-                var pl = parentLayout;
-                var rr = rootRect;
-                var heightTween = ctx.Tween.TweenFloat(
-                    () => 0f,
-                    t => {
-                        if (pl) {
-                            pl.preferredHeight = Mathf.LerpUnclamped(startHeight, targetHeight, t);
-                        }
-
-                        if (rr) {
-                            LayoutRebuilder.ForceRebuildLayoutImmediate(rr);
-                        }
-                    },
-                    1f, 0.14f, ease: O5Ease.OutBack);
-                layoutTweens.Add(heightTween);
-                dropdown.LayoutSeq = heightTween;
-            }
-
-            var cg = listCg;
-            float startAlpha = cg.alpha;
-            layoutTweens.Add(ctx.Tween.TweenFloat(
-                () => 0f,
-                t => {
-                    if (cg) {
-                        cg.alpha = Mathf.LerpUnclamped(startAlpha, targetAlpha, t);
-                    }
-                },
-                1f, 0.16f));
-        }
-
+        Action UpdateHeight = ListHeightUpdater(
+            ctx, parent, listCg, headerH, listGap,
+            () => dropdown.IsDisposed, () => dropdown.Expanded, () => dropdown.Values.Count,
+            tween => {
+                dropdown.LayoutSeq?.Kill();
+                dropdown.LayoutSeq = tween;
+            });
         dropdown.OnLayoutChanged = UpdateHeight;
 
         var headerTrigger = rect.gameObject.AddComponent<EventTrigger>();
@@ -196,7 +236,6 @@ public static partial class O5Factory {
                 case InputButton.Left:
                     dropdown.ToggleExpanded();
                     UpdateHeight();
-                    LayoutRebuilder.ForceRebuildLayoutImmediate(rootRect);
                     break;
 
                 case InputButton.Middle:
@@ -264,6 +303,7 @@ public static partial class O5Factory {
         TMPro.TextMeshProUGUI tmp = ControlText(ctx, rect, ctx.Theme.FontSizeBody);
         tmp.text = options.Summary(options.Value);
         tmp.rectTransform.offsetMax = new Vector2(-48f, 0f);
+        tmp.raycastTarget = false;
         tmp.enableWordWrapping = false;
         tmp.overflowMode = TMPro.TextOverflowModes.Ellipsis;
 
@@ -297,8 +337,7 @@ public static partial class O5Factory {
         listRect.offsetMax = new Vector2(0f, -(headerH + listGap));
 
         Image listBg = list.AddComponent<Image>();
-        listBg.sprite = ctx.Sprites.RoundedControl;
-        listBg.type = Image.Type.Sliced;
+        SetSliced(ctx, listBg, ctx.Sprites.RoundedControl);
         listBg.color = ctx.Theme.ObjectBG;
 
         VerticalLayoutGroup layout = list.AddComponent<VerticalLayoutGroup>();
@@ -329,58 +368,13 @@ public static partial class O5Factory {
             options
         );
 
-        LayoutElement? parentLayout = parent.GetComponent<LayoutElement>();
-        List<ITweenHandle> layoutTweens = new();
-        void UpdateHeight() {
-            if (dropdown.IsDisposed) {
-                return;
-            }
-
-            float rowHeight = ctx.Theme.ControlHeightFor(ctx.Theme.FontSizeBody);
-            float spacing = layout.spacing;
-            float listHeight = (dropdown.Values.Count * rowHeight) + spacing;
-            float targetHeight = dropdown.Expanded ? ((headerH + listGap) + listHeight) : headerH;
-            float targetAlpha = dropdown.Expanded ? 1f : 0f;
-
-            foreach (var h in layoutTweens) {
-                h.Kill();
-            }
-
-            layoutTweens.Clear();
-            dropdown.LayoutSeq?.Kill();
-
-            if (parentLayout) {
-                float startHeight = parentLayout.preferredHeight;
-                var pl = parentLayout;
-                var rr = rootRect;
-                var heightTween = ctx.Tween.TweenFloat(
-                    () => 0f,
-                    t => {
-                        if (pl) {
-                            pl.preferredHeight = Mathf.LerpUnclamped(startHeight, targetHeight, t);
-                        }
-
-                        if (rr) {
-                            LayoutRebuilder.ForceRebuildLayoutImmediate(rr);
-                        }
-                    },
-                    1f, 0.14f, ease: O5Ease.OutBack);
-                layoutTweens.Add(heightTween);
-                dropdown.LayoutSeq = heightTween;
-            }
-
-            var cg = listCg;
-            float startAlpha = cg.alpha;
-            layoutTweens.Add(ctx.Tween.TweenFloat(
-                () => 0f,
-                t => {
-                    if (cg) {
-                        cg.alpha = Mathf.LerpUnclamped(startAlpha, targetAlpha, t);
-                    }
-                },
-                1f, 0.16f));
-        }
-
+        Action UpdateHeight = ListHeightUpdater(
+            ctx, parent, listCg, headerH, listGap,
+            () => dropdown.IsDisposed, () => dropdown.Expanded, () => dropdown.Values.Count,
+            tween => {
+                dropdown.LayoutSeq?.Kill();
+                dropdown.LayoutSeq = tween;
+            });
         dropdown.OnLayoutChanged = UpdateHeight;
 
         var headerTrigger = rect.gameObject.AddComponent<EventTrigger>();
@@ -392,7 +386,6 @@ public static partial class O5Factory {
                 case InputButton.Left:
                     dropdown.ToggleExpanded();
                     UpdateHeight();
-                    LayoutRebuilder.ForceRebuildLayoutImmediate(rootRect);
                     break;
 
                 case InputButton.Middle:

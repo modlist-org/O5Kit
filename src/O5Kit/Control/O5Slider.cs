@@ -152,6 +152,11 @@ public class O5Slider : O5Object {
     }
 
     private ITweenHandle? _fillTween, _changeTween, _stateTween, _shakeTween;
+    private float _fillTarget = float.NaN;
+    private float _changeTarget = float.NaN;
+
+    /// <summary>True while the pointer drags this slider: visuals then follow the value without tweens.</summary>
+    internal bool IsDragging { get; set; }
     private float _shakeOffset, _shakeAppliedOffset;
     private float _shakeAppliedX = float.NaN;
 #if !IL2CPP
@@ -345,7 +350,7 @@ public class O5Slider : O5Object {
             float wheel = O5Input.MouseScrollDelta.y;
             if (Mathf.Abs(wheel) > 0.0001f) {
                 double step = Math.Max(0.01d, Math.Abs(Max - Min) * 0.01d);
-                if (UnityEngine.Input.GetKey(KeyCode.LeftShift) || UnityEngine.Input.GetKey(KeyCode.RightShift)) {
+                if (O5Input.GetKey(KeyCode.LeftShift) || O5Input.GetKey(KeyCode.RightShift)) {
                     step *= 0.1d;
                 }
                 double next = ApplyDragFilter(Value + wheel * step);
@@ -387,13 +392,28 @@ public class O5Slider : O5Object {
             OnChanged?.Invoke(Value);
         }
 
-        string shown = Value.ToString(Format);
-        _isUpdatingFromCode = true;
-        InputCore.SetValue(shown, false);
-        _isUpdatingFromCode = false;
-
-        UpdateVisual();
+        ShowValueText();
+        UpdateVisual(IsDragging);
         FlashIfExternal(changed, notify);
+    }
+
+    /// <summary>Mirrors a value owned by another control: no callback, no change flash, no tweens.</summary>
+    internal void SetSilent(double value) {
+        if (IsDisposed || double.IsNaN(value)) {
+            return;
+        }
+
+        _lastRaw = value;
+        Value = ClampSafe(ApplyDragFilter(value), EffectiveInputMin, EffectiveInputMax, ClampInput);
+        ShowValueText();
+        UpdateVisual(true);
+    }
+
+    // SetValue skips the field when the formatted text is unchanged.
+    private void ShowValueText() {
+        _isUpdatingFromCode = true;
+        InputCore.SetValue(Value.ToString(Format), false);
+        _isUpdatingFromCode = false;
     }
 
     private double _lastRaw = double.NaN;
@@ -413,10 +433,7 @@ public class O5Slider : O5Object {
 
         OnChanged?.Invoke(Value);
 
-        _isUpdatingFromCode = true;
-        InputCore.SetValue(Value.ToString(Format), false);
-        _isUpdatingFromCode = false;
-
+        ShowValueText();
         UpdateVisual();
     }
 
@@ -494,14 +511,16 @@ public class O5Slider : O5Object {
             return;
         }
 
-        _fillTween?.Kill();
-        _changeTween?.Kill();
-
         float changeAlpha = DefaultValue.HasValue && Math.Abs(DefaultValue.Value - Value) > 0.0001 ? 1f : 0f;
+        float fillT = ToFillT(Normalize());
 
         if (noAnimate) {
+            _fillTween?.Kill();
+            _changeTween?.Kill();
+            _fillTarget = fillT;
+            _changeTarget = changeAlpha;
             if (ShowFill) {
-                SetFillT(ToFillT(Normalize()));
+                SetFillT(fillT);
             }
 
             Color ci = ChangedImage.color;
@@ -516,13 +535,27 @@ public class O5Slider : O5Object {
             return;
         }
 
-        if (ShowFill) {
-            _fillTween = TweenFillT(ToFillT(Normalize()), 0.6f, O5Ease.OutExpo);
+        // Sliders synced every frame land here: a value already shown or on its way starts nothing.
+        bool fillShown = fillT == _fillTarget
+            && (_fillTween is { IsAlive: true } || Mathf.Abs(FillRect.anchorMax.x - fillT) < 0.0001f);
+        if (ShowFill && !fillShown) {
+            _fillTween?.Kill();
+            _fillTween = TweenFillT(fillT, 0.6f, O5Ease.OutExpo);
         }
 
         var changed = ChangedImage;
         var changedUp = ChangedUpImage;
         bool showFill = ShowFill;
+        bool changeShown = changeAlpha == _changeTarget
+            && (_changeTween is { IsAlive: true }
+                || (Mathf.Abs(changed.color.a - changeAlpha) < 0.001f
+                    && (!showFill || Mathf.Abs(changedUp.color.a - changeAlpha) < 0.001f)));
+        if (changeShown) {
+            return;
+        }
+
+        _changeTarget = changeAlpha;
+        _changeTween?.Kill();
         float changedStart = changed.color.a;
         float changedUpStart = changedUp.color.a;
         _changeTween = Ctx.Tween.TweenFloat(
@@ -696,14 +729,19 @@ public class O5Slider : O5Object {
     // background-shaped clip, so tiny values never squash the 9-slice corners.
     // The changed-dot counter-slides to stay pinned to the background.
     private void SetFillT(float t) {
+        RectTransform dot = ChangedUpImage.rectTransform;
+        if (FillRect.anchorMax.x == t && dot.anchorMax.x == 1f - t) {
+            return;
+        }
+
         FillRect.anchorMin = new Vector2(t - 1f, FillRect.anchorMin.y);
         FillRect.anchorMax = new Vector2(t, FillRect.anchorMax.y);
-        RectTransform dot = ChangedUpImage.rectTransform;
         dot.anchorMin = new Vector2(1f - t, dot.anchorMin.y);
         dot.anchorMax = new Vector2(1f - t, dot.anchorMax.y);
     }
 
     private ITweenHandle TweenFillT(float targetT, float duration, O5Ease ease) {
+        _fillTarget = targetT;
         float startT = FillRect.anchorMax.x;
         return Ctx.Tween.TweenFloat(
             () => 0f,

@@ -274,8 +274,7 @@ public class ResizeHandle
                     break;
             }
 
-            Image image = handle.AddComponent<Image>();
-            image.color = Color.clear;
+            handle.AddComponent<EmptyGraphic>().raycastTarget = true;
 
             ResizeHandle resize = handle.AddComponent<ResizeHandle>();
 
@@ -313,7 +312,48 @@ public class ResizeFrameFollower
     private bool _hasShow;
     private bool _lastShow;
 
-    private void LateUpdate() => Sync();
+    // Full copy at this interval, for changes the cheap per-frame check does not read (anchors, parent).
+    private const int FullSyncInterval = 30;
+    private int _framesSinceSync;
+    private Vector3 _panelPosition;
+    private Vector3 _panelScale;
+    private Quaternion _panelRotation;
+    private Rect _panelRect;
+
+    private void LateUpdate() {
+        if (++_framesSinceSync >= FullSyncInterval || PanelChanged()) {
+            Sync();
+        }
+    }
+
+    private bool PanelChanged() {
+        if (Panel == null || _self == null || _cachedPanel != Panel || !_hasShow) {
+            return true;
+        }
+
+        bool show = IsPanelShown();
+        if (show != _lastShow) {
+            return true;
+        }
+
+        // Hidden: the handles are inactive, so the frame's rect does not matter until the panel shows again.
+        if (!show) {
+            return false;
+        }
+
+        if (Panel.localPosition != _panelPosition
+            || Panel.rect != _panelRect
+            || Panel.localScale != _panelScale
+            || Panel.localRotation != _panelRotation) {
+            return true;
+        }
+
+        int offset = _self.GetSiblingIndex() - Panel.GetSiblingIndex();
+        return offset != 1 && offset != 0;
+    }
+
+    private bool IsPanelShown()
+        => Panel!.gameObject.activeSelf && (_panelGroup == null || _panelGroup.blocksRaycasts);
 
     /// <summary>Copies the panel's layout, visibility and sibling order onto this frame.</summary>
     public void Sync() {
@@ -322,6 +362,7 @@ public class ResizeFrameFollower
             return;
         }
 
+        _framesSinceSync = 0;
         _self ??= transform.AsRectTransform();
         var self = _self;
         if (self == null) {
@@ -353,7 +394,12 @@ public class ResizeFrameFollower
         Quaternion localRot = Panel.localRotation;
         if (self.localRotation != localRot) self.localRotation = localRot;
 
-        bool show = Panel.gameObject.activeSelf && (_panelGroup == null || _panelGroup.blocksRaycasts);
+        _panelPosition = Panel.localPosition;
+        _panelRect = Panel.rect;
+        _panelScale = localScale;
+        _panelRotation = localRot;
+
+        bool show = IsPanelShown();
         if (!_hasShow || _lastShow != show) {
             _hasShow = true;
             _lastShow = show;

@@ -124,7 +124,10 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
     /// <summary>Fired when expansion changes so the factory can animate layout.</summary>
     public Action? OnLayoutChanged;
 
-    /// <summary>Fired after <see cref="RebuildList"/> recreates the dropdown rows.</summary>
+    /// <summary>
+    /// Fired after the row objects under <see cref="ListRect"/> were recreated, or discarded because the options
+    /// changed while the list was closed. Rows only exist from the first expand on.
+    /// </summary>
     public event Action? OnListRebuilt;
 
     private ITweenHandle? _triangleTween, _triangleTintTween, _changeTween, _indicatorTween;
@@ -132,6 +135,7 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
     /// <summary>Layout height tween owned by the factory. Killed on dispose.</summary>
     public ITweenHandle? LayoutSeq { get; set; }
     private readonly List<ITweenHandle> _itemHoverTweens = new();
+    private bool _rowsBuilt;
     private readonly List<Image> _indicatorPills = new();
     private Image? _indicatorBarTrack;
     private Image? _indicatorBarDot;
@@ -315,6 +319,9 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
 
         Expanded = expanded;
         if (ListObject != null) {
+            if (expanded && !_rowsBuilt) {
+                BuildRows();
+            }
             ListObject.SetActive(expanded);
             if (expanded) {
                 LayoutRebuilder.ForceRebuildLayoutImmediate(ListRect);
@@ -386,7 +393,7 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
         var triImg = TriangleIcon;
         if (triImg) {
             _triangleTintTween = Ctx.Tween.TweenColor(
-                () => triImg.color, v => { if (triImg) triImg.color = v; }, targetColor, 0.2f);
+                () => triImg ? triImg.color : targetColor, v => { if (triImg) triImg.color = v; }, targetColor, 0.2f);
         }
 
         var changed = ChangedImage;
@@ -406,16 +413,23 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
         }
     }
 
-    /// <summary>Rebuilds list rows from <see cref="Values"/>.</summary>
+    /// <summary>Rebuilds list rows from <see cref="Values"/>. A closed list drops its rows and builds them when it opens.</summary>
     public void RebuildList() {
-        if (IsDisposed) {
+        if (IsDisposed || ListObject == null) {
             return;
         }
 
-        if (ListObject == null) {
-            return;
+        RebuildIndicator();
+        if (Expanded) {
+            BuildRows();
+        } else if (_rowsBuilt) {
+            ClearRows();
+            OnListRebuilt?.Invoke();
         }
+    }
 
+    private void ClearRows() {
+        _rowsBuilt = false;
         foreach (var tween in _itemHoverTweens) {
             tween?.Kill();
         }
@@ -429,8 +443,11 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
                 UnityEngine.Object.Destroy(child.gameObject);
             }
         }
+    }
 
-        var theme = Ctx.Theme;
+    private void BuildRows() {
+        ClearRows();
+        _rowsBuilt = true;
         foreach (T item in Values) {
             GameObject row = new("Row");
             row.transform.SetParent(ListObject.transform, false);
@@ -439,8 +456,7 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
             rowRect.sizeDelta = new Vector2(0f, Ctx.Theme.ControlHeightFor(Ctx.Theme.FontSizeBody));
 
             Image rowImage = row.AddComponent<Image>();
-            rowImage.sprite = Ctx.Sprites.RoundedControl;
-            rowImage.type = Image.Type.Sliced;
+            O5Factory.SetSliced(Ctx, rowImage, Ctx.Sprites.RoundedControl);
             rowImage.color = Color.clear;
 
             TMPro.TextMeshProUGUI rowText = CreateRowText(rowRect);
@@ -456,7 +472,7 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
                     hoverTween?.Kill();
                     _itemHoverTweens.Remove(hoverTween!);
                     hoverTween = Ctx.Tween.TweenColor(
-                        () => img.color, v => img.color = v, Ctx.Theme.ObjectActive, 0.12f);
+                        () => img ? img.color : Color.clear, v => { if (img) img.color = v; }, Ctx.Theme.ObjectActive, 0.12f);
                     _itemHoverTweens.Add(hoverTween);
                 }
             ),
@@ -464,7 +480,7 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
                     hoverTween?.Kill();
                     _itemHoverTweens.Remove(hoverTween!);
                     hoverTween = Ctx.Tween.TweenColor(
-                        () => img.color, v => img.color = v, Color.clear, 0.12f);
+                        () => img ? img.color : Color.clear, v => { if (img) img.color = v; }, Color.clear, 0.12f);
                     _itemHoverTweens.Add(hoverTween);
                 }
             ),
@@ -476,14 +492,16 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
 
                     O5UiEvents.OnDropdownPicked?.Invoke();
                     Set(item);
-                    rowImage.color = Color.clear;
+                    hoverTween?.Kill();
+                    if (img) {
+                        img.color = Color.clear;
+                    }
                     SetExpanded(false, notifyAudio: false);
                 }
             )
             );
         }
 
-        RebuildIndicator();
         OnListRebuilt?.Invoke();
     }
 
@@ -547,8 +565,7 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
         rect.sizeDelta = Vector2.zero;
 
         var img = obj.AddComponent<Image>();
-        img.sprite = Ctx.Sprites.RoundedControl;
-        img.type = Image.Type.Sliced;
+        O5Factory.SetSliced(Ctx, img, Ctx.Sprites.RoundedControl);
         img.raycastTarget = false;
         if (img.sprite != null && img.sprite.border.y > 0f && img.sprite.pixelsPerUnit > 0f) {
             float targetRadius = O5Dropdown.IndicatorHeight * 0.5f;
@@ -715,6 +732,7 @@ public class O5Dropdown<T> : O5Object, O5Dropdown.IWheelSelectable {
         tmp.color = theme.Text;
         tmp.alignment = TMPro.TextAlignmentOptions.Left;
         tmp.verticalAlignment = TMPro.VerticalAlignmentOptions.Middle;
+        tmp.raycastTarget = false;
 
         return tmp;
     }

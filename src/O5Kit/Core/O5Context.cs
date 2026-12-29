@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("O5Kit.Tests")]
+
 namespace O5Kit.Core;
 
 /// <summary>Owned O5Kit instance. Create one per consumer (game/mod) and pass it to every factory: no shared static state, so multiple consumers in one process cannot clobber each other's sprites, fonts, theme or config.</summary>
@@ -18,7 +20,7 @@ public sealed class O5Context : IDisposable {
     /// <summary>Sprite slicing style handed to the default sprite provider.</summary>
     public O5SpriteStyle SpriteStyle { get; }
 
-    /// <summary>Scale-aware rounded shape sprites. Feed <see cref="O5ShapeSprites.Tick"/> the canvas scale each frame and <see cref="O5ShapeSprites.Track"/> the canvas root.</summary>
+    /// <summary>Scale-aware rounded shape sprites. Feed <see cref="O5ShapeSprites.Tick"/> the canvas scale each frame and <see cref="O5ShapeSprites.Track(Transform)"/> the canvas root.</summary>
     public O5ShapeSprites Shapes { get; }
 
     /// <summary>Active sprite source.</summary>
@@ -49,6 +51,7 @@ public sealed class O5Context : IDisposable {
     private GameObject? _dragBlocker;
     private int _dragBlockerRefs;
     private bool _disposed;
+    private Color32[]? _colorPickerBuffer;
 #if IL2CPP
     private static bool _il2CppTypesRegistered;
 #endif
@@ -68,6 +71,7 @@ public sealed class O5Context : IDisposable {
         RegisterIl2CppType<O5Kit.Behaviour.DragHandler>();
         RegisterIl2CppType<O5Kit.Behaviour.NonRaycastButton>();
         RegisterIl2CppType<O5Kit.Behaviour.OventHandler>();
+        RegisterIl2CppType<O5Kit.Behaviour.OventHoverPump>();
         RegisterIl2CppType<O5Kit.Behaviour.ResizeHandle>();
         RegisterIl2CppType<O5Kit.Behaviour.ResizeFrameFollower>();
         RegisterIl2CppType<O5Kit.Behaviour.UIScrollController>();
@@ -156,6 +160,18 @@ public sealed class O5Context : IDisposable {
         _themed.RemoveAll(weak => !weak.TryGetTarget(out var obj) || obj.IsDisposed);
     }
 
+    /// <summary>
+    /// Scratch pixels shared by this context's color pickers. Exactly <paramref name="length"/> long
+    /// (<c>Texture2D.SetPixels32</c> needs the full texture size). Contents are undefined on return: fill every
+    /// pixel and upload before returning to the caller. Main thread only.
+    /// </summary>
+    internal Color32[] GetColorPickerBuffer(int length) {
+        if (_colorPickerBuffer == null || _colorPickerBuffer.Length != length) {
+            _colorPickerBuffer = new Color32[length];
+        }
+        return _colorPickerBuffer;
+    }
+
     /// <summary>True while a control holds the top-most drag raycast blocker (e.g. infinite slider drag).</summary>
     public bool IsDragBlocking => _dragBlockerRefs > 0;
 
@@ -221,6 +237,7 @@ public sealed class O5Context : IDisposable {
             UnityEngine.Object.Destroy(_dragBlocker);
         }
         _dragBlocker = null;
+        _colorPickerBuffer = null;
         Tooltip.Dispose();
         foreach (var owned in _owned) {
             owned.Dispose();

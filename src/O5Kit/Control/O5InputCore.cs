@@ -10,6 +10,30 @@ using MelonLoader;
 
 namespace O5Kit.Control;
 
+/// <summary>Caret blink curve cut into discrete steps: a slow sine fade to dim, then a quick return to full.</summary>
+internal static class O5CaretBlink {
+    /// <summary>Highest step (fully visible). Step 0 is the dimmest.</summary>
+    public const int Steps = 6;
+
+    /// <summary>Length of one blink in seconds.</summary>
+    public const float Period = FadeOut + FadeIn;
+
+    private const float FadeOut = 0.55f;
+    private const float FadeIn = 0.12f;
+    private const float MinAlpha = 0.35f;
+
+    /// <summary>Visible step at <paramref name="time"/> seconds into the blink.</summary>
+    public static int StepAt(float time) {
+        double level = time < FadeOut
+            ? 0.5d + 0.5d * Math.Cos(Math.PI * Math.Max(0f, time) / FadeOut)
+            : Math.Sin(0.5d * Math.PI * Math.Min(1f, (time - FadeOut) / FadeIn));
+        return (int)Math.Round(level * Steps);
+    }
+
+    /// <summary>Caret alpha of a step.</summary>
+    public static float AlphaOf(int step) => MinAlpha + (1f - MinAlpha) * step / Steps;
+}
+
 /// <summary>Shared focus/caret/placeholder logic behind text-based controls.</summary>
 public class O5InputCore {
     /// <summary>Owning kit context.</summary>
@@ -30,8 +54,10 @@ public class O5InputCore {
     /// <summary>Placeholder text. May be null.</summary>
     public TMPro.TextMeshProUGUI? Placeholder { get; }
 
-    private ITweenHandle? _caretTween, _placeholderTween;
-    private bool _caretLooping, _hasFocused;
+    private ITweenHandle? _placeholderTween;
+    private bool _caretBlinking, _hasFocused;
+    private float _caretTime;
+    private int _caretStep = O5CaretBlink.Steps;
     private bool _suppressChanged;
 
     /// <summary>Wires a TMP input with focus tracking and caret animation.</summary>
@@ -77,6 +103,9 @@ public class O5InputCore {
     public void OnTick() {
         bool focused = InputField.isFocused;
         if (focused == _hasFocused) {
+            if (_caretBlinking) {
+                TickCaret();
+            }
             return;
         }
 
@@ -141,57 +170,29 @@ public class O5InputCore {
     private void OnValueEndEdit(string value) => OnEndEdit?.Invoke(value);
 
     private void UpdateCaretAnimation(bool focused) {
-        if (focused) {
-            if (_caretLooping) {
-                return;
-            }
-
-            _caretLooping = true;
-            _caretTween?.Kill();
-            InputField.caretColor = Ctx.Theme.ObjectActive;
-            PlayCaretDown();
+        if (focused == _caretBlinking) {
             return;
         }
 
-        _caretLooping = false;
-        _caretTween?.Kill();
+        _caretBlinking = focused;
+        _caretTime = 0f;
+        _caretStep = O5CaretBlink.Steps;
         InputField.caretColor = Ctx.Theme.ObjectActive;
     }
 
-    private void PlayCaretDown() {
-        if (!_caretLooping) {
+    // Writing caretColor rebuilds the caret mesh and rebatches the canvas, so only a changed step is written.
+    private void TickCaret() {
+        float speed = Ctx.Config.AnimationSpeed;
+        _caretTime = speed > 0f ? (_caretTime + Time.unscaledDeltaTime * speed) % O5CaretBlink.Period : 0f;
+        int step = O5CaretBlink.StepAt(_caretTime);
+        if (step == _caretStep) {
             return;
         }
 
-        var field = InputField;
-        _caretTween = Ctx.Tween.TweenFloat(
-            () => field ? field.caretColor.a : 0.35f,
-            v => {
-                if (field) {
-                    var color = field.caretColor;
-                    color.a = v;
-                    field.caretColor = color;
-                }
-            },
-            0.35f, 0.55f, PlayCaretUp, O5Ease.InOutSine);
-    }
-
-    private void PlayCaretUp() {
-        if (!_caretLooping) {
-            return;
-        }
-
-        var field = InputField;
-        _caretTween = Ctx.Tween.TweenFloat(
-            () => field ? field.caretColor.a : 1f,
-            v => {
-                if (field) {
-                    var color = field.caretColor;
-                    color.a = v;
-                    field.caretColor = color;
-                }
-            },
-            1f, 0.12f, PlayCaretDown);
+        _caretStep = step;
+        var color = InputField.caretColor;
+        color.a = O5CaretBlink.AlphaOf(step);
+        InputField.caretColor = color;
     }
 
     private void UpdatePlaceholder(bool focused) {
@@ -206,7 +207,7 @@ public class O5InputCore {
 
         var ph = Placeholder;
         _placeholderTween = Ctx.Tween.TweenFloat(
-            () => ph.color.a,
+            () => ph ? ph.color.a : target,
             v => {
                 if (ph) {
                     Color c = ph.color;
@@ -228,9 +229,8 @@ public class O5InputCore {
             }
         }
 
-        _caretLooping = false;
-        _caretTween?.Kill();
+        _caretBlinking = false;
         _placeholderTween?.Kill();
-        _caretTween = _placeholderTween = null;
+        _placeholderTween = null;
     }
 }

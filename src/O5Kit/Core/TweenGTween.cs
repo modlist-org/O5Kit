@@ -28,6 +28,21 @@ public sealed class GTweenRunner : ITweenRunner {
 
     private readonly GTweensContext _context = new();
     private GTweenPump? _pump;
+    private int _faultsLogged;
+
+    private const int MaxFaultLogs = 4;
+
+    /// <summary>Creates a runner with its own tween context. <see cref="Shared"/> is enough for most uses.</summary>
+    public GTweenRunner() => _context.TweenFaulted = LogFault;
+
+    // The throwing tween is already dead, so each one reports once; the cap covers call sites that keep starting new ones.
+    private void LogFault(Exception e) {
+        if (_faultsLogged >= MaxFaultLogs) {
+            return;
+        }
+        _faultsLogged++;
+        Debug.LogWarning($"[O5Kit] Tween stopped after an exception: {e}");
+    }
 
     /// <inheritdoc/>
     public ITweenHandle TweenFloat(Func<float> getter, Action<float> setter, float to, float duration, Action? onComplete = null, O5Ease ease = O5Ease.OutSine)

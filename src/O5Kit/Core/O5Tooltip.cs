@@ -22,6 +22,7 @@ public sealed class O5Tooltip : IDisposable {
 
     private Vector2 _velocity;
     private bool _visible;
+    private bool _hiding;
     private float _showTimer;
     private ITweenHandle? _fade;
     private bool _disposed;
@@ -59,6 +60,7 @@ public sealed class O5Tooltip : IDisposable {
         img.color = _ctx.Theme.TooltipBG;
         img.sprite = _ctx.Sprites.RoundedControl;
         img.type = Image.Type.Sliced;
+        _ctx.Shapes.Track(img);
         _bgImage = img;
         _ctx.ThemeChanged += OnThemeChanged;
 
@@ -83,12 +85,18 @@ public sealed class O5Tooltip : IDisposable {
             return;
         }
 
+        // The fade-out ended without completing (killed or dropped by the tween backend).
+        if (_hiding && (_fade == null || !_fade.IsAlive)) {
+            FinishHide();
+            return;
+        }
+
         if (_showTimer > 0f) {
             _showTimer -= Time.unscaledDeltaTime;
             if (_showTimer <= 0f && _canvas != null) {
                 _fade?.Kill();
                 var c = _canvas;
-                _fade = _ctx.Tween.TweenFloat(() => c.alpha, v => c.alpha = v, Mathf.Clamp01(_ctx.Config.TooltipOpacity), FadeDuration);
+                _fade = FadeTo(c, Mathf.Clamp01(_ctx.Config.TooltipOpacity));
             }
 
             return;
@@ -144,25 +152,41 @@ public sealed class O5Tooltip : IDisposable {
         _rect.position = ClampToScreen(O5Input.MousePosition + new Vector2(20f, -20f));
 
         _canvas.alpha = 0f;
+        _hiding = false;
         _visible = true;
         _showTimer = ShowDelay;
     }
 
     /// <summary>Fades the tooltip out. Ignored when tooltips are disabled.</summary>
     public void Hide() {
-        if (!_ctx.Config.TooltipEnabled || _obj == null || _canvas == null) {
+        if (!_ctx.Config.TooltipEnabled || !_visible || _hiding || _obj == null || _canvas == null) {
             return;
         }
 
         _fade?.Kill();
         _showTimer = 0f;
-        var c = _canvas;
-        var o = _obj;
-        _fade = _ctx.Tween.TweenFloat(() => c.alpha, v => c.alpha = v, 0f, FadeDuration, () => {
-            _visible = false;
-            o.SetActive(false);
-        });
+        _hiding = true;
+        _fade = FadeTo(_canvas, 0f, FinishHide);
     }
+
+    private void FinishHide() {
+        _hiding = false;
+        _visible = false;
+        if (_obj) {
+            _obj!.SetActive(false);
+        }
+    }
+
+    // The canvas can be destroyed under a running fade (scene wipe, canvas teardown).
+    private ITweenHandle FadeTo(CanvasGroup group, float alpha, Action? onComplete = null)
+        => _ctx.Tween.TweenFloat(
+            () => group ? group.alpha : alpha,
+            v => {
+                if (group) {
+                    group.alpha = v;
+                }
+            },
+            alpha, FadeDuration, onComplete);
 
     /// <summary>Hides and destroys the tooltip.</summary>
     public void Dispose() {
@@ -172,6 +196,7 @@ public sealed class O5Tooltip : IDisposable {
 
         _disposed = true;
         _visible = false;
+        _hiding = false;
         _showTimer = 0f;
         _velocity = Vector2.zero;
         _fade?.Kill();

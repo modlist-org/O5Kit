@@ -21,6 +21,8 @@ internal static class ColorSpaceTests {
             T.Approx(x, back, $"sRGB<->Linear roundtrip {x}", 1e-5);
         }
 
+        Scheduling();
+
         // Opaque and clear colors need zero compensation
         var opaqueTint = O5ColorSpace.ComputeLinearBlendTint(new Color(0.5f, 0.5f, 0.9f, 1f), 0.1f, true);
         var clearTint = O5ColorSpace.ComputeLinearBlendTint(new Color(0.5f, 0.5f, 0.9f, 0f), 0.1f, true);
@@ -98,6 +100,33 @@ internal static class ColorSpaceTests {
 
             int err = Math.Max(Math.Abs(gr - lr), Math.Max(Math.Abs(gg - lg), Math.Abs(gb - lb)));
             T.Check(err <= c.MaxChannelErr, $"linear blend parity {c.Name}", $"gamma=({gr},{gg},{gb}) linear=({lr},{lg},{lb}) err={err}");
+        }
+    }
+
+    private static void Scheduling() {
+        T.Check(O5ColorSpace.NeedsBlendTint(0.5f) && !O5ColorSpace.NeedsBlendTint(1f) && !O5ColorSpace.NeedsBlendTint(0f), "only partial alpha needs a tint");
+
+        // Every slot is re-examined exactly once per cycle.
+        bool once = true;
+        for (int index = 0; index < 40; index++) {
+            int turns = 0;
+            for (int frame = 1000; frame < 1000 + O5ColorSpace.RescanSlices; frame++) {
+                turns += O5ColorSpace.IsRescanTurn(index, frame) ? 1 : 0;
+            }
+            once &= turns == 1;
+        }
+        T.Check(once, "each slot gets one rescan turn per cycle");
+
+        // Consecutive instance ids and 16-byte aligned pointers must both spread over the refresh period.
+        foreach (var (name, first, step) in new[] { ("instance ids", -120000L, -2L), ("pointers", 0x7F12_3456_7000L, 16L) }) {
+            var buckets = new int[O5ColorSpace.ChainRefreshFrames];
+            bool inRange = true;
+            for (int i = 0; i < 1200; i++) {
+                int offset = O5ColorSpace.StaggerOffset(first + (i * step), buckets.Length);
+                inRange &= offset >= 0 && offset < buckets.Length;
+                buckets[offset]++;
+            }
+            T.Check(inRange && buckets.Max() <= 60, $"chain refresh of {name} is spread out", $"max bucket={buckets.Max()} of 1200");
         }
     }
 

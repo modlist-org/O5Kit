@@ -68,6 +68,7 @@ public class O5MultiDropdown<T> : O5Object where T : struct, Enum {
     /// <summary>Layout height tween owned by the factory. Killed on dispose.</summary>
     public ITweenHandle? LayoutSeq { get; set; }
     private readonly List<TMPro.TextMeshProUGUI> _selectionIcons = new();
+    private bool _rowsBuilt;
 
     /// <summary>Creates a multi dropdown over factory-built visuals.</summary>
     /// <param name="ctx">Owning kit context.</param>
@@ -198,6 +199,9 @@ public class O5MultiDropdown<T> : O5Object where T : struct, Enum {
 
         Expanded = expanded;
         if (ListObject != null) {
+            if (expanded && !_rowsBuilt) {
+                BuildRows();
+            }
             ListObject.SetActive(expanded);
             if (expanded) {
                 LayoutRebuilder.ForceRebuildLayoutImmediate(ListRect);
@@ -268,7 +272,7 @@ public class O5MultiDropdown<T> : O5Object where T : struct, Enum {
         var triImg = TriangleIcon;
         if (triImg) {
             _triangleTintTween = Ctx.Tween.TweenColor(
-                () => triImg.color, v => { if (triImg) triImg.color = v; }, targetColor, 0.2f);
+                () => triImg ? triImg.color : targetColor, v => { if (triImg) triImg.color = v; }, targetColor, 0.2f);
         }
 
         var changed = ChangedImage;
@@ -289,21 +293,35 @@ public class O5MultiDropdown<T> : O5Object where T : struct, Enum {
         UpdateSelectionVisuals();
     }
 
-    /// <summary>Rebuilds flag rows from <see cref="Values"/>.</summary>
+    /// <summary>Rebuilds flag rows from <see cref="Values"/>. A closed list drops its rows and builds them when it opens.</summary>
     public void RebuildList() {
         if (IsDisposed || ListObject == null) {
             return;
         }
 
+        if (Expanded) {
+            BuildRows();
+        } else if (_rowsBuilt) {
+            ClearRows();
+        }
+    }
+
+    private void ClearRows() {
+        _rowsBuilt = false;
         _selectionIcons.Clear();
 
         for (int i = ListObject.transform.childCount - 1; i >= 0; i--) {
             Transform child = ListObject.transform.GetChild(i);
             if (child != null) {
+                child.SetParent(null, false);
                 UnityEngine.Object.Destroy(child.gameObject);
             }
         }
+    }
 
+    private void BuildRows() {
+        ClearRows();
+        _rowsBuilt = true;
         var theme = Ctx.Theme;
         foreach (T item in Values) {
             GameObject row = new("Row");
@@ -313,8 +331,7 @@ public class O5MultiDropdown<T> : O5Object where T : struct, Enum {
             rowRect.sizeDelta = new Vector2(0f, Ctx.Theme.ControlHeightFor(Ctx.Theme.FontSizeBody));
 
             Image rowImage = row.AddComponent<Image>();
-            rowImage.sprite = Ctx.Sprites.RoundedControl;
-            rowImage.type = Image.Type.Sliced;
+            O5Factory.SetSliced(Ctx, rowImage, Ctx.Sprites.RoundedControl);
             rowImage.color = Color.clear;
 
             TMPro.TextMeshProUGUI rowText = CreateRowText(rowRect);

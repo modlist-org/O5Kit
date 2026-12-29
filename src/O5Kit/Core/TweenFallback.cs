@@ -1642,14 +1642,14 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
 
     private bool _probed;
     private bool _available;
-    private MotionBinding? _floatBinding;
-    private MotionBinding? _colorBinding;
-    private MotionBinding? _vector2Binding;
-    private MotionBinding? _vector3Binding;
+    private MotionPlayer<float>? _floatPlayer;
+    private MotionPlayer<Color>? _colorPlayer;
+    private MotionPlayer<Vector2>? _vector2Player;
+    private MotionPlayer<Vector3>? _vector3Player;
     private object?[] _easeValues = Array.Empty<object?>();
-    private MethodInfo? _isActive;
-    private MethodInfo? _tryCancel;
-    private MethodInfo? _tryComplete;
+    private Func<object, bool>? _isActive;
+    private Func<object, bool>? _tryCancel;
+    private Func<object, bool>? _tryComplete;
 
     /// <summary>Whether a game-shipped LitMotion was found, bound and verified with a no-op motion. Cached after the first check.</summary>
     public bool IsAvailable {
@@ -1670,7 +1670,7 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             from = to;
         }
 
-        return Play(_floatBinding!, from, to, duration, setter, ease, onComplete);
+        return Play(_floatPlayer!, from, to, duration, setter, ease, onComplete);
     }
 
     /// <inheritdoc/>
@@ -1684,7 +1684,7 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             from = to;
         }
 
-        return Play(_colorBinding!, from, to, duration, setter, ease, onComplete);
+        return Play(_colorPlayer!, from, to, duration, setter, ease, onComplete);
     }
 
     /// <inheritdoc/>
@@ -1707,7 +1707,7 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             } catch {
             }
         };
-        return Play(_colorBinding!, from, to, duration, setter, ease, onComplete);
+        return Play(_colorPlayer!, from, to, duration, setter, ease, onComplete);
     }
 
     /// <inheritdoc/>
@@ -1730,7 +1730,7 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             } catch {
             }
         };
-        return Play(_floatBinding!, from, to, duration, setter, ease, onComplete);
+        return Play(_floatPlayer!, from, to, duration, setter, ease, onComplete);
     }
 
     /// <inheritdoc/>
@@ -1755,7 +1755,7 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             } catch {
             }
         };
-        return Play(_floatBinding!, from, to, duration, setter, ease, onComplete);
+        return Play(_floatPlayer!, from, to, duration, setter, ease, onComplete);
     }
 
     /// <inheritdoc/>
@@ -1778,7 +1778,7 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             } catch {
             }
         };
-        return Play(_vector2Binding!, from, to, duration, setter, ease, onComplete);
+        return Play(_vector2Player!, from, to, duration, setter, ease, onComplete);
     }
 
     /// <inheritdoc/>
@@ -1801,7 +1801,7 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             } catch {
             }
         };
-        return Play(_vector2Binding!, from, to, duration, setter, ease, onComplete);
+        return Play(_vector2Player!, from, to, duration, setter, ease, onComplete);
     }
 
     /// <inheritdoc/>
@@ -1824,7 +1824,7 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             } catch {
             }
         };
-        return Play(_vector3Binding!, from, to, duration, setter, ease, onComplete);
+        return Play(_vector3Player!, from, to, duration, setter, ease, onComplete);
     }
 
     /// <inheritdoc/>
@@ -1847,26 +1847,21 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             } catch {
             }
         };
-        return Play(_vector2Binding!, from, to, duration, setter, ease, onComplete);
+        return Play(_vector2Player!, from, to, duration, setter, ease, onComplete);
     }
 
     /// <inheritdoc/>
     public ITweenHandle Delay(float seconds, Action? onComplete = null) {
         Ensure();
         ThrowIfUnavailable();
-        return Play(_floatBinding!, 0f, 1f, Math.Max(seconds, 0.0001f), _ => { }, O5Ease.Linear, onComplete);
+        return Play(_floatPlayer!, 0f, 1f, Math.Max(seconds, 0.0001f), _ => { }, O5Ease.Linear, onComplete);
     }
 
-    private ITweenHandle Play<T>(MotionBinding binding, T from, T to, float duration, Action<T> setter, O5Ease ease, Action? onComplete) {
+    private ITweenHandle Play<T>(MotionPlayer<T> player, T from, T to, float duration, Action<T> setter, O5Ease ease, Action? onComplete) {
         try {
-            object builder = binding.Create.Invoke(null, new object?[] { from, to, Math.Max(duration, 0.0001f) })!;
-            builder = binding.WithEase.Invoke(builder, new object?[] { EaseValue(ease) })!;
-            if (onComplete != null) {
-                builder = binding.WithOnComplete.Invoke(builder, new object?[] { AdaptDelegate(binding.OnCompleteParam, onComplete) })!;
-            }
-
-            object handle = binding.Bind.Invoke(builder, new object?[] { AdaptDelegate(binding.BindParam, setter) })!;
-            return new Handle(this, handle);
+            var handle = new Handle(this, onComplete);
+            handle.Motion = player.Play(from, to, Math.Max(duration, 0.0001f), EaseValue(ease), handle.Finished, setter);
+            return handle;
         } catch {
             // Bound at probe time but failed now (e.g. LitMotion torn down): snap instead of throwing.
             try {
@@ -1938,10 +1933,10 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             return;
         }
 
-        MotionBinding? fb = MotionBinding.BindValue(lmotion, typeof(float));
-        MotionBinding? cb = MotionBinding.BindValue(lmotion, typeof(Color));
-        MotionBinding? v2b = MotionBinding.BindValue(lmotion, typeof(Vector2));
-        MotionBinding? v3b = MotionBinding.BindValue(lmotion, typeof(Vector3));
+        MotionPlayer<float>? fb = MotionPlayer<float>.Bind(lmotion);
+        MotionPlayer<Color>? cb = MotionPlayer<Color>.Bind(lmotion);
+        MotionPlayer<Vector2>? v2b = MotionPlayer<Vector2>.Bind(lmotion);
+        MotionPlayer<Vector3>? v3b = MotionPlayer<Vector3>.Bind(lmotion);
         if (fb == null || cb == null || v2b == null || v3b == null) {
             _available = false;
             return;
@@ -1980,25 +1975,28 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
             }
         }
 
-        // Functional verification: a no-op motion must create, bind and cancel without throwing.
+        Func<object, bool> isActiveCall = BindHandleCall(isActive);
+        Func<object, bool> tryCancelCall = BindHandleCall(tryCancel);
+        Func<object, bool> tryCompleteCall = BindHandleCall(tryComplete);
+
+        // Functional verification: a no-op motion must create, bind, report its state and cancel without throwing.
         try {
-            object builder = fb.Create.Invoke(null, new object?[] { 0f, 1f, 0.0001f })!;
-            builder = fb.WithEase.Invoke(builder, new object?[] { easeValues[(int)O5Ease.Linear] })!;
-            object h = fb.Bind.Invoke(builder, new object?[] { (Action<float>)(_ => { }) })!;
-            tryCancel.Invoke(null, new object?[] { h });
+            object h = fb.Play(0f, 1f, 0.0001f, easeValues[(int)O5Ease.Linear]!, () => { }, _ => { });
+            isActiveCall(h);
+            tryCancelCall(h);
         } catch {
             _available = false;
             return;
         }
 
-        _floatBinding = fb;
-        _colorBinding = cb;
-        _vector2Binding = v2b;
-        _vector3Binding = v3b;
+        _floatPlayer = fb;
+        _colorPlayer = cb;
+        _vector2Player = v2b;
+        _vector3Player = v3b;
         _easeValues = easeValues;
-        _isActive = isActive;
-        _tryCancel = tryCancel;
-        _tryComplete = tryComplete;
+        _isActive = isActiveCall;
+        _tryCancel = tryCancelCall;
+        _tryComplete = tryCompleteCall;
         _available = true;
     }
 
@@ -2056,24 +2054,29 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
         return null;
     }
 
-    private sealed class MotionBinding {
-        public readonly MethodInfo Create;
-        public readonly MethodInfo WithEase;
-        public readonly MethodInfo WithOnComplete;
-        public readonly Type OnCompleteParam;
-        public readonly MethodInfo Bind;
-        public readonly Type BindParam;
-
-        public MotionBinding(MethodInfo create, MethodInfo withEase, MethodInfo withOnComplete, MethodInfo bind) {
-            Create = create;
-            WithEase = withEase;
-            WithOnComplete = withOnComplete;
-            OnCompleteParam = withOnComplete.GetParameters()[0].ParameterType;
-            Bind = bind;
-            BindParam = bind.GetParameters()[0].ParameterType;
+    // MotionHandle is a struct: the generic helper unboxes it once instead of building an argument array per call.
+    private static Func<object, bool> BindHandleCall(MethodInfo method) {
+        try {
+            return (Func<object, bool>)typeof(ShippedLitMotionRunner)
+                .GetMethod(nameof(BindHandleCallCore), BindingFlags.NonPublic | BindingFlags.Static)!
+                .MakeGenericMethod(method.GetParameters()[0].ParameterType)
+                .Invoke(null, new object[] { method })!;
+        } catch {
+            return handle => (bool)method.Invoke(null, new object[] { handle })!;
         }
+    }
 
-        public static MotionBinding? BindValue(Type lmotion, Type valueType) {
+    private static Func<object, bool> BindHandleCallCore<THandle>(MethodInfo method) {
+        var call = (Func<THandle, bool>)Delegate.CreateDelegate(typeof(Func<THandle, bool>), method);
+        return handle => call((THandle)handle);
+    }
+
+    /// <summary>Starts one motion of a value type and returns its boxed handle.</summary>
+    private abstract class MotionPlayer<T> {
+        public abstract object Play(T from, T to, float duration, object ease, Action onComplete, Action<T> setter);
+
+        public static MotionPlayer<T>? Bind(Type lmotion) {
+            Type valueType = typeof(T);
             try {
                 MethodInfo? create = null;
                 MethodInfo[] methods = lmotion.GetMethods(BindingFlags.Public | BindingFlags.Static);
@@ -2134,42 +2137,123 @@ public sealed class ShippedLitMotionRunner : ITweenRunner {
                     return null;
                 }
 
-                return new MotionBinding(create, withEase, withOnComplete, bind);
+                try {
+                    return (MotionPlayer<T>)Activator.CreateInstance(
+                        typeof(DelegatePlayer<,,,>).MakeGenericType(
+                            typeof(T), builder, withEase.GetParameters()[0].ParameterType, bind.ReturnType),
+                        create, withEase, withOnComplete, bind)!;
+                } catch {
+                    return new ReflectionPlayer<T>(create, withEase, withOnComplete, bind);
+                }
             } catch {
                 return null;
             }
         }
     }
 
+    // Typed delegates over the generic builder struct: no argument arrays and no boxed builder per step.
+    private sealed class DelegatePlayer<T, TBuilder, TEase, THandle> : MotionPlayer<T> where TBuilder : struct {
+        private delegate TBuilder EaseCall(ref TBuilder builder, TEase ease);
+        private delegate TBuilder CompleteCall(ref TBuilder builder, Action callback);
+        private delegate THandle BindCall(ref TBuilder builder, Action<T> setter);
+
+        private readonly Func<T, T, float, TBuilder> _create;
+        private readonly EaseCall _withEase;
+        private readonly CompleteCall _withOnComplete;
+        private readonly BindCall _bind;
+
+        public DelegatePlayer(MethodInfo create, MethodInfo withEase, MethodInfo withOnComplete, MethodInfo bind) {
+            _create = (Func<T, T, float, TBuilder>)Delegate.CreateDelegate(typeof(Func<T, T, float, TBuilder>), create);
+            _withEase = (EaseCall)Delegate.CreateDelegate(typeof(EaseCall), withEase);
+            _withOnComplete = (CompleteCall)Delegate.CreateDelegate(typeof(CompleteCall), withOnComplete);
+            _bind = (BindCall)Delegate.CreateDelegate(typeof(BindCall), bind);
+        }
+
+        public override object Play(T from, T to, float duration, object ease, Action onComplete, Action<T> setter) {
+            TBuilder builder = _create(from, to, duration);
+            builder = _withEase(ref builder, (TEase)ease);
+            builder = _withOnComplete(ref builder, onComplete);
+            return _bind(ref builder, setter)!;
+        }
+    }
+
+    private sealed class ReflectionPlayer<T> : MotionPlayer<T> {
+        private readonly MethodInfo _create;
+        private readonly MethodInfo _withEase;
+        private readonly MethodInfo _withOnComplete;
+        private readonly Type _onCompleteParam;
+        private readonly MethodInfo _bind;
+        private readonly Type _bindParam;
+
+        public ReflectionPlayer(MethodInfo create, MethodInfo withEase, MethodInfo withOnComplete, MethodInfo bind) {
+            _create = create;
+            _withEase = withEase;
+            _withOnComplete = withOnComplete;
+            _onCompleteParam = withOnComplete.GetParameters()[0].ParameterType;
+            _bind = bind;
+            _bindParam = bind.GetParameters()[0].ParameterType;
+        }
+
+        public override object Play(T from, T to, float duration, object ease, Action onComplete, Action<T> setter) {
+            object builder = _create.Invoke(null, new object?[] { from, to, duration })!;
+            builder = _withEase.Invoke(builder, new object?[] { ease })!;
+            builder = _withOnComplete.Invoke(builder, new object?[] { AdaptDelegate(_onCompleteParam, onComplete) })!;
+            return _bind.Invoke(builder, new object?[] { AdaptDelegate(_bindParam, setter) })!;
+        }
+    }
+
     private sealed class Handle : ITweenHandle {
         private readonly ShippedLitMotionRunner _owner;
-        private readonly object _handle;
+        private Action? _onComplete;
+        private bool _done;
 
-        public Handle(ShippedLitMotionRunner owner, object handle) {
+        /// <summary>Boxed MotionHandle. Null until the motion is bound.</summary>
+        public object? Motion;
+
+        public Handle(ShippedLitMotionRunner owner, Action? onComplete) {
             _owner = owner;
-            _handle = handle;
+            _onComplete = onComplete;
+        }
+
+        /// <summary>Completion callback handed to LitMotion for every motion, so a finished handle never queries it again.</summary>
+        public void Finished() {
+            _done = true;
+            Action? callback = _onComplete;
+            _onComplete = null;
+            callback?.Invoke();
         }
 
         public bool IsAlive {
             get {
-                try {
-                    MethodInfo? m = _owner._isActive;
-                    if (m == null) {
-                        return false;
-                    }
-
-                    object? r = m.Invoke(null, new object?[] { _handle });
-                    return r is bool b && b;
-                } catch {
+                if (_done || Motion == null) {
                     return false;
                 }
+
+                try {
+                    if (_owner._isActive!(Motion)) {
+                        return true;
+                    }
+                } catch {
+                }
+
+                _done = true;
+                return false;
             }
         }
 
         public void Kill(bool complete = false) {
+            if (_done || Motion == null) {
+                return;
+            }
+
             try {
-                MethodInfo? m = complete ? _owner._tryComplete : _owner._tryCancel;
-                m?.Invoke(null, new object?[] { _handle });
+                if (complete) {
+                    _owner._tryComplete!(Motion);
+                } else {
+                    _done = true;
+                    _onComplete = null;
+                    _owner._tryCancel!(Motion);
+                }
             } catch {
             }
         }

@@ -232,5 +232,55 @@ internal static class EvalTests {
         var dec = Evaluator<decimal>.Evaluate("2.5", 0m);
         T.Eq(2.5m, dec.result, "decimal eval value");
         T.Eq(EvalState.Ok, dec.state, "decimal eval state");
+
+        TryApi();
+        ManagedParser();
+    }
+
+    // Called directly: with the native library present, Evaluate only reaches it for rejected input.
+    private static void ManagedParser() {
+        (string Expr, double Expected)[] valid = [
+            ("1+2*3", 7), ("(1+2)*3", 9), ("10-2-3", 5), ("-5+3", -2), ("--5", 5), ("-(2+3)", -5), (" 1 + 2 ", 3),
+            ("((2))", 2), ("7%3", 1), ("2*3%2", 0), (" 1 + 2 * ( 3 + 4 ) ", 15), ("2*-0.5", -1), ("pi*2", Math.PI * 2),
+            ("E", Math.E), (".5", 0.5), ("5.", 5), ("8/2/2", 2),
+        ];
+        foreach (var (expr, expected) in valid) {
+            T.Check(FallbackParser.TryEval(expr, out double value), $"managed {expr}");
+            T.Approx(expected, value, $"managed {expr} value");
+        }
+        foreach (string expr in new[] { "", " ", "1+", "(1", "()", "(1)(2)", ".", "q", "5!", ")", "1 2", "7%0", "5/0", "0/0", "PIE", "1.2.3", "*2" }) {
+            T.Check(!FallbackParser.TryEval(expr, out _), $"managed rejects {expr}");
+        }
+    }
+
+    private static void TryApi() {
+        T.Check(Evaluator<double>.TryEvaluate("1+2*3", 0.0, out double value, out EvalState state)
+            && value == 7.0 && state == EvalState.Ok, "TryEvaluate ok");
+        T.Check(Evaluator<double>.TryEvaluate("200", 0.0, out value, out state, 0.0, 100.0)
+            && value == 100.0 && state == EvalState.OverRange, "TryEvaluate clamps");
+        T.Check(!Evaluator<double>.TryEvaluate("1+", 5.0, out value, out state)
+            && value == 5.0 && state == EvalState.Error, "TryEvaluate keeps the current value on error");
+        T.Check(Evaluator<int>.TryParse("(1+2)*3", out int parsed) && parsed == 9, "TryParse int");
+        T.Check(!Evaluator<double>.TryParse(null, out _), "TryParse null");
+
+        // Values the target type cannot hold are errors, not OverflowException.
+        T.Eq(EvalState.Error, Evaluator<int>.Evaluate("99999999999", 1).state, "int overflow is Error");
+        T.Eq(EvalState.Error, Evaluator<int>.Evaluate("NaN", 1).state, "NaN int is Error");
+        T.Eq(EvalState.Error, Evaluator<byte>.Evaluate("0-1", 1).state, "byte underflow is Error");
+        T.Eq(EvalState.Error, Evaluator<long>.Evaluate("9223372036854775808", 1L).state, "long overflow is Error");
+        T.Eq(EvalState.Error, Evaluator<decimal>.Evaluate("1e30", 1m).state, "decimal overflow is Error");
+        T.Eq(int.MaxValue, Evaluator<int>.Evaluate("2147483647", 1).result, "int max fits");
+
+        // Half-typed input must not raise first-chance exceptions either: they cost a stack walk per keystroke.
+        int raised = 0;
+        void Count(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e) => raised++;
+        AppDomain.CurrentDomain.FirstChanceException += Count;
+        string[] partial = ["-", "(", "1+", "1+(", "1.2.3", "*", "3*(2", "sq", ")", "99999999999", "5/0", new string('(', 5000), new string('-', 5000)];
+        foreach (string text in partial) {
+            Evaluator<double>.TryEvaluate(text, 0.0, out _, out _);
+            Evaluator<int>.TryEvaluate(text, 0, out _, out _);
+        }
+        AppDomain.CurrentDomain.FirstChanceException -= Count;
+        T.Eq(0, raised, "partial input raises no exceptions");
     }
 }

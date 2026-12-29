@@ -269,7 +269,7 @@ public class O5Button : O5Object {
         var bg = Background;
         var pressed = Ctx.Theme.ButtonPressed;
         Color settle = _hovered ? Ctx.Theme.ButtonHover : NormalColor;
-        _hoverTween = Ctx.Tween.TweenColor(() => bg.color, v => bg.color = v,
+        _hoverTween = Ctx.Tween.TweenColor(() => bg ? bg.color : pressed, v => { if (bg) bg.color = v; },
             pressed, 0.06f, () => {
                 if (IsDisposed) {
                     return;
@@ -283,7 +283,7 @@ public class O5Button : O5Object {
         _hoverTween?.Kill();
 
         var bg = Background;
-        _hoverTween = Ctx.Tween.TweenColor(() => bg.color, v => bg.color = v,
+        _hoverTween = Ctx.Tween.TweenColor(() => bg ? bg.color : target, v => { if (bg) bg.color = v; },
             target, duration);
     }
 

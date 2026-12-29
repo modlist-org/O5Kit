@@ -339,7 +339,8 @@ public class O5Segmented<T> : O5Object {
             return;
         }
 
-        _hoverTweens[index] = Ctx.Tween.TweenColor(() => bg.color, v => bg.color = v, target, duration);
+        _hoverTweens[index] = Ctx.Tween.TweenColor(
+            () => bg ? bg.color : target, v => { if (bg) bg.color = v; }, target, duration);
     }
 
     /// <summary>Refreshes selection tint, label style and changed-dot.</summary>

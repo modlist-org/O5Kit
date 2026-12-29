@@ -51,6 +51,39 @@ public sealed class O5Canvas : IDisposable {
         return created;
     }
 
+    /// <summary>
+    /// Gives an already parented <paramref name="root"/> its own nested canvas and raycaster, so changes below it
+    /// rebatch only itself. Draw order still follows the sibling order: never enable <c>overrideSorting</c> on it,
+    /// which would also escape an outer <see cref="RectMask2D"/>. Pair with <see cref="RemoveNested"/>.
+    /// Returns null when no parent canvas exists: a canvas there would become a root and take over the rect.
+    /// </summary>
+    internal static Canvas? AddNested(GameObject root) {
+        // GetComponentInParent skips inactive parents.
+        bool hasParentCanvas = false;
+        for (Transform? t = root.transform.parent; t != null && !hasParentCanvas; t = t.parent) {
+            hasParentCanvas = t.GetComponent<Canvas>() != null;
+        }
+        if (!hasParentCanvas) {
+            return null;
+        }
+
+        var canvas = root.AddComponent<Canvas>();
+        // TMP needs these and would otherwise add them from its first mesh build.
+        canvas.additionalShaderChannels = AdditionalCanvasShaderChannels.TexCoord1
+            | AdditionalCanvasShaderChannels.Normal
+            | AdditionalCanvasShaderChannels.Tangent;
+        root.AddComponent<GraphicRaycaster>();
+        O5ColorSpace.Track(canvas);
+        return canvas;
+    }
+
+    /// <summary>Unregisters a canvas from <see cref="AddNested"/>. The caller destroys the object.</summary>
+    internal static void RemoveNested(Canvas? canvas) {
+        if (canvas != null) {
+            O5ColorSpace.Untrack(canvas);
+        }
+    }
+
     /// <summary>Recomputes the reference resolution from a UI scale multiplier.</summary>
     /// <param name="scale">Scale multiplier (1 = 1920x1080 reference).</param>
     public void ApplyScale(float scale) {

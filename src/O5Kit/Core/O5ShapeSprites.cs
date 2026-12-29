@@ -26,10 +26,15 @@ public readonly record struct O5Shape(float Radius, float Stroke = 0f, bool Flat
 public sealed class O5ShapeSprites : IDisposable {
     private const float ReferencePpu = 100f;
     private const int SettleFrames = 4;
+    private const int MaxRetainedSprites = 64;
 
     private readonly Dictionary<(O5Shape, int), Sprite> _cache = new();
     private readonly Dictionary<int, O5Shape> _shapeOf = new();
     private readonly List<Transform> _roots = new();
+    private readonly List<Image> _images = new();
+    private readonly HashSet<int> _imageIds = new();
+    private int _imagesCompactAt = 64;
+    private int _evictAt = MaxRetainedSprites;
     private float _scale = 1f;
     private float _pending = -1f;
     private int _pendingFrames;
@@ -58,6 +63,36 @@ public sealed class O5ShapeSprites : IDisposable {
     public void Track(Transform root) {
         if (root && !_roots.Contains(root)) {
             _roots.Add(root);
+        }
+    }
+
+    /// <summary>Swaps the sprite of <paramref name="image"/> on scale changes wherever it is parented. Not needed under a tracked root.</summary>
+    /// <param name="image">Image showing a sprite from <see cref="Get"/>. Held until destroyed.</param>
+    public void Track(Image image) {
+        if (!image || _disposed || !_imageIds.Add(image.GetInstanceID())) {
+            return;
+        }
+
+        _images.Add(image);
+        if (_images.Count >= _imagesCompactAt) {
+            CompactImages();
+            _imagesCompactAt = Math.Max(64, _images.Count * 2);
+        }
+    }
+
+    /// <summary>Shows <paramref name="shape"/> on <paramref name="image"/> and tracks it across scale changes.</summary>
+    /// <param name="image">Target image.</param>
+    /// <param name="shape">Shape in canvas units.</param>
+    public void Assign(Image image, O5Shape shape) {
+        image.sprite = Get(shape);
+        Track(image);
+    }
+
+    private void CompactImages() {
+        _images.RemoveAll(image => !image);
+        _imageIds.Clear();
+        foreach (Image image in _images) {
+            _imageIds.Add(image.GetInstanceID());
         }
     }
 
@@ -94,31 +129,41 @@ public sealed class O5ShapeSprites : IDisposable {
     private void Apply(float scaleFactor) {
         _scale = scaleFactor;
         _roots.RemoveAll(r => !r);
+        CompactImages();
         foreach (Transform root in _roots) {
             foreach (Image img in root.GetComponentsInChildren<Image>(true)) {
-                Sprite current = img.sprite;
-                if (current && _shapeOf.TryGetValue(current.GetInstanceID(), out O5Shape shape)) {
-                    Sprite next = Get(shape);
-                    if (current != next) {
-                        img.sprite = next;
-                    }
-                }
+                Swap(img);
             }
+        }
+        foreach (Image img in _images) {
+            Swap(img);
         }
 
         EvictStale();
     }
 
-    // Drops other-scale sprites no Image still uses; untracked canvases keep theirs until released.
-    private void EvictStale() {
-        int key = Mathf.RoundToInt(_scale * 1000f);
-        List<(O5Shape, int)>? stale = null;
-        foreach (var entry in _cache) {
-            if (entry.Key.Item2 != key) {
-                (stale ??= new()).Add(entry.Key);
+    private void Swap(Image img) {
+        Sprite current = img.sprite;
+        if (current && _shapeOf.TryGetValue(current.GetInstanceID(), out O5Shape shape)) {
+            Sprite next = Get(shape);
+            if (current != next) {
+                img.sprite = next;
             }
         }
-        if (stale == null) {
+    }
+
+    // Every known image has moved to the current scale, but Get() also hands sprites to images outside the
+    // tracked roots, and destroying one in use blanks it. Old scales are therefore kept until they pile up;
+    // only then are the holders looked up process-wide.
+    private void EvictStale() {
+        int key = Mathf.RoundToInt(_scale * 1000f);
+        int staleCount = 0;
+        foreach (var entry in _cache) {
+            if (entry.Key.Item2 != key) {
+                staleCount++;
+            }
+        }
+        if (staleCount < _evictAt) {
             return;
         }
 
@@ -126,12 +171,19 @@ public sealed class O5ShapeSprites : IDisposable {
         try {
             foreach (Image img in Resources.FindObjectsOfTypeAll<Image>()) {
                 Sprite s = img.sprite;
-                if (s) {
+                if (s && _shapeOf.ContainsKey(s.GetInstanceID())) {
                     inUse.Add(s.GetInstanceID());
                 }
             }
         } catch {
             return;
+        }
+
+        var stale = new List<(O5Shape, int)>(staleCount);
+        foreach (var entry in _cache) {
+            if (entry.Key.Item2 != key) {
+                stale.Add(entry.Key);
+            }
         }
 
         foreach (var k in stale) {
@@ -146,7 +198,11 @@ public sealed class O5ShapeSprites : IDisposable {
                 Object.Destroy(sprite);
             }
             _cache.Remove(k);
+            staleCount--;
         }
+
+        // What is left is really in use: wait for another batch before looking again.
+        _evictAt = staleCount + MaxRetainedSprites;
     }
 
     private static Sprite Rasterize(O5Shape shape, float scale) {
@@ -209,5 +265,7 @@ public sealed class O5ShapeSprites : IDisposable {
         _cache.Clear();
         _shapeOf.Clear();
         _roots.Clear();
+        _images.Clear();
+        _imageIds.Clear();
     }
 }

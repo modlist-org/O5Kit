@@ -30,10 +30,12 @@ public sealed class O5Window : O5Object {
     /// <summary>Fired when the panel receives pointer-down (focus).</summary>
     public event Action<O5Window>? Focused;
 
+    private readonly Canvas? _canvas;
     private ITweenHandle? _closeTween;
 
-    private O5Window(O5Context ctx, string id, RectTransform panel, RectTransform content, Image iconImage, TMPro.TextMeshProUGUI titleText, O5WindowOptions options)
+    private O5Window(O5Context ctx, string id, RectTransform panel, Canvas? canvas, RectTransform content, Image iconImage, TMPro.TextMeshProUGUI titleText, O5WindowOptions options)
         : base(ctx, id, panel) {
+        _canvas = canvas;
         Content = content;
         IconImage = iconImage;
         TitleText = titleText;
@@ -51,6 +53,7 @@ public sealed class O5Window : O5Object {
 
         var panel = new GameObject("Panel").AddComponent<RectTransform>();
         panel.SetParent(parent, false);
+        var canvas = O5Canvas.AddNested(panel.gameObject);
         panel.anchorMin = panel.anchorMax = panel.pivot = new Vector2(0.5f, 0.5f);
         panel.sizeDelta = options.Size;
         panel.anchoredPosition = options.Position ?? Vector2.zero;
@@ -59,6 +62,7 @@ public sealed class O5Window : O5Object {
         bg.color = options.PanelColor ?? theme.PanelBG;
         bg.type = Image.Type.Sliced;
         bg.sprite = sprites.RoundedPanel;
+        ctx.Shapes.Track(bg);
 
         if (options.ClipContent) {
             panel.gameObject.AddComponent<RectMask2D>();
@@ -82,6 +86,7 @@ public sealed class O5Window : O5Object {
         topImage.color = options.TopBarColor ?? theme.TopBar;
         topImage.type = Image.Type.Sliced;
         topImage.sprite = sprites.TopBar;
+        ctx.Shapes.Track(topImage);
 
         bool showIcon = options.Icon != null;
         float iconSize = options.IconSize;
@@ -97,6 +102,7 @@ public sealed class O5Window : O5Object {
         var iconImage = iconObj.AddComponent<Image>();
         iconImage.sprite = options.Icon;
         iconImage.preserveAspect = true;
+        iconImage.raycastTarget = false;
         iconObj.SetActive(showIcon);
 
         var titleText = new GameObject("Title").AddComponent<TMPro.TextMeshProUGUI>();
@@ -107,6 +113,7 @@ public sealed class O5Window : O5Object {
         titleText.color = options.TitleColor ?? theme.Text;
         titleText.alignment = TMPro.TextAlignmentOptions.Left;
         titleText.verticalAlignment = TMPro.VerticalAlignmentOptions.Middle;
+        titleText.raycastTarget = false;
         var titleRect = titleText.rectTransform;
         titleRect.anchorMin = Vector2.zero;
         titleRect.anchorMax = Vector2.one;
@@ -124,7 +131,7 @@ public sealed class O5Window : O5Object {
         var window = new O5Window(
             ctx,
             options.Id ?? options.Title,
-            panel, content, iconImage, titleText, options);
+            panel, canvas, content, iconImage, titleText, options);
 
         if (options.ShowCloseButton) {
             BuildCloseButton(topBar, window);
@@ -137,6 +144,7 @@ public sealed class O5Window : O5Object {
             outline.color = theme.Outline;
             outline.sprite = sprites.RoundedOutline;
             outline.type = Image.Type.Sliced;
+            ctx.Shapes.Track(outline);
             outline.raycastTarget = false;
             var outlineRect = outline.rectTransform;
             outlineRect.anchorMin = Vector2.zero;
@@ -193,7 +201,8 @@ public sealed class O5Window : O5Object {
         Color softRed = window.Ctx.Theme.SoftRed;
         bgImage.color = O5Palette.Transparent(softRed);
 
-        var xText = O5FactoryIcons.CreateIcon(close, "X", window.Ctx.Fonts.Icons, O5Icons.X, Color.white);
+        var xText = O5FactoryIcons.CreateIcon(
+            close, "X", window.Ctx.Fonts.Icons, O5Icons.X, Color.white, fixedFontSize: 30f);
         var xRect = xText.rectTransform;
         xRect.anchorMin = Vector2.zero;
         xRect.anchorMax = Vector2.one;
@@ -206,7 +215,7 @@ public sealed class O5Window : O5Object {
             (EventTriggerType.PointerEnter, () => {
                 window._closeTween?.Kill();
                 window._closeTween = window.Ctx.Tween.TweenFloat(
-                    () => bg.color.a,
+                    () => bg ? bg.color.a : 0f,
                     v => {
                         if (bg) {
                             var c = bg.color;
@@ -219,7 +228,7 @@ public sealed class O5Window : O5Object {
             (EventTriggerType.PointerExit, () => {
                 window._closeTween?.Kill();
                 window._closeTween = window.Ctx.Tween.TweenFloat(
-                    () => bg.color.a,
+                    () => bg ? bg.color.a : 0f,
                     v => {
                         if (bg) {
                             var c = bg.color;
@@ -266,6 +275,7 @@ public sealed class O5Window : O5Object {
 
         _closeTween?.Kill();
         _closeTween = null;
+        O5Canvas.RemoveNested(_canvas);
         base.Dispose();
         UnityEngine.Object.Destroy(Rect.gameObject);
     }

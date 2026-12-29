@@ -153,8 +153,7 @@ public sealed class O5SpriteEditor : O5Object {
         workspace.offsetMin = new Vector2(22f, 184f);
         workspace.offsetMax = new Vector2(-22f, -6f);
         var workspaceBg = workspaceObj.AddComponent<Image>();
-        workspaceBg.sprite = sprites.RoundedControl;
-        workspaceBg.type = Image.Type.Sliced;
+        O5Factory.SetSliced(ctx, workspaceBg, sprites.RoundedControl);
         workspaceBg.color = theme.ObjectBG;
         workspaceBg.raycastTarget = true;
 
@@ -200,6 +199,7 @@ public sealed class O5SpriteEditor : O5Object {
         hint.rectTransform.offsetMin = new Vector2(22f, 60f);
         hint.rectTransform.offsetMax = new Vector2(-22f, 82f);
         hint.color = ctx.Theme.TextDim;
+        hint.raycastTarget = false;
 
         var cancel = O5Factory.Button(ctx, content, "sprite_editor_cancel", new O5ButtonOptions { Text = options.CancelLabel });
         cancel.Rect.anchorMin = new Vector2(1f, 0f);
@@ -250,7 +250,6 @@ public sealed class O5SpriteEditor : O5Object {
         _blocker.transform.SetSiblingIndex(_blocker.transform.parent.childCount - 1);
         _window.Rect.transform.SetSiblingIndex(_window.Rect.transform.parent.childCount - 1);
         _window.SetTitle(title);
-        Canvas.ForceUpdateCanvases();
         int width = texture ? texture.width : 0;
         int height = texture ? texture.height : 0;
         RebuildSliders(width, height);
@@ -350,8 +349,7 @@ public sealed class O5SpriteEditor : O5Object {
         handle.anchorMax = new Vector2(0.5f, 0.5f);
         handle.sizeDelta = vertical ? new Vector2(24f, 42f) : new Vector2(42f, 24f);
         Image handleImage = handleObject.AddComponent<Image>();
-        handleImage.sprite = ctx.Sprites.RoundedControl;
-        handleImage.type = Image.Type.Sliced;
+        O5Factory.SetSliced(ctx, handleImage, ctx.Sprites.RoundedControl);
         handleImage.color = ctx.Theme.EditorGuideShadow;
         handleImage.raycastTarget = false;
 
@@ -363,8 +361,7 @@ public sealed class O5SpriteEditor : O5Object {
         handleFill.offsetMin = new Vector2(3f, 3f);
         handleFill.offsetMax = new Vector2(-3f, -3f);
         Image handleFillImage = handleFillObject.AddComponent<Image>();
-        handleFillImage.sprite = ctx.Sprites.RoundedControl;
-        handleFillImage.type = Image.Type.Sliced;
+        O5Factory.SetSliced(ctx, handleFillImage, ctx.Sprites.RoundedControl);
         handleFillImage.color = ctx.Theme.EditorGuide;
         handleFillImage.raycastTarget = false;
 
@@ -441,7 +438,7 @@ public sealed class O5SpriteEditor : O5Object {
             return;
         }
 
-        _sliders[index].Set(Math.Round(value), false);
+        _sliders[index].SetSilent(Math.Round(value));
     }
 
     private void SetEditor(Texture2D? texture, Vector4 border) {
@@ -553,6 +550,7 @@ public sealed class O5SpriteEditor : O5Object {
             return;
         }
 
+        Vector4 previous = _border;
         float x = Mathf.Round(Mathf.Clamp(local.x + width * 0.5f, 0f, width) / width * _texture.width);
         float y = Mathf.Round(Mathf.Clamp(local.y + height * 0.5f, 0f, height) / height * _texture.height);
         switch (guide) {
@@ -568,6 +566,10 @@ public sealed class O5SpriteEditor : O5Object {
             case O5SpriteGuide.Top:
                 _border.w = Mathf.Clamp(_texture.height - y, 0f, _texture.height - _border.y);
                 break;
+        }
+
+        if (_border == previous) {
+            return;
         }
 
         UpdateGuides();
